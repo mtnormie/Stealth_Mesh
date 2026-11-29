@@ -1,0 +1,23 @@
+[Unit]
+Description=Stealth Mesh Rear-Echelon Admin Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=stealthmesh
+Group=stealthmesh
+WorkingDirectory=/opt/stealth_mesh
+EnvironmentFile=/etc/stealth-mesh/admin.env
+Environment=STEALTH_MESH_HOST=127.0.0.1
+Environment=STEALTH_MESH_PORT=8765
+ExecStart=/usr/bin/python3 -m app.main
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

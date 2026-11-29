@@ -4,10 +4,10 @@ Embedded C++ firmware for the physical Stealth Mesh node using **ESP32-C3 SuperM
 
 ## Features
 
-- **`src/radio_driver.cpp`:** Direct SPI register driver for Semtech `SX1276` (`RegVersion == 0x12`), 8-channel 868 MHz ISM frequency table, RSSI/SNR telemetry, and hardware intra-packet **FHSS** (`RegHopPeriod = 0x24` + `DIO2` `FhssChangeChannel`). Defaults to **RX-only** on boot so the PA is protected if powered before the antenna is attached.
-- **`src/packet_handler.cpp`:** Binary wire format (`SMSH` magic + `CRC-32`) matching `core/packet.py`, plus a 32-entry ring deduplicator and bounded hop-limit relay forwarding.
-- **`src/message_queue.cpp`:** Bounded 16-slot FIFO frame queue in static RAM.
-- **`src/main.cpp`:** Autonomous Wi-Fi Access Point (`StealthMesh-N-XXXX`, password `stealthmesh868`) serving an iPhone-ready PWA web messenger at `http://192.168.4.1` and USB-CDC JSON telemetry at `115200` baud.
+- **`src/radio_driver.cpp`:** Direct SPI register driver for Semtech `SX1276` (`RegVersion == 0x12`), 16-channel wideband nonlinear 64-step FHSS schedule (`856.3–885.7 MHz`), dynamic per-group `RegSyncWord`, configurable TX power (`2..17 dBm`), dual RF profiles (`PROFILE|REB` `SF9/125kHz` and `PROFILE|STEALTH` `SF7/250kHz` ~55 ms burst), 30-second `TOD-FHSS` start-channel rotation (`TOD|1|<unix_sec>`), Listen-Before-Talk (`RegModemStat`), and automatic base-channel recovery.
+- **`src/packet_handler.cpp`:** Binary wire format (`SMSH` + `CRC-32`) with full per-packet wire-frame whitening (`whitenWireFrame` / `dewhitenWireFrame`, zero cleartext headers on air), `AES-256-GCM` authenticated payload encryption (`96-bit IV` + `128-bit tag` + header `AAD`), 128-entry ring deduplicator, and `hop_limit` (`1..8`) enforcement.
+- **`src/message_queue.cpp`:** Bounded 16-slot FIFO frame queue in static RAM with zeroizing `clear()`.
+- **`src/main.cpp`:** Zero-RF-leakage (`0.00 mW` Wi-Fi & Bluetooth hard-disabled) wired USB-CDC interface (`115200` baud) with **Ghost Fighter Mode** (`ROLE|GHOST`, default ON — zero auto-relays, zero auto-pings), dedicated relay mode (`ROLE|RELAY` / `RELAY_SEED|<8hex>`), stateless RAM-only `PBKDF2-HMAC-SHA256` key provisioning (`SECRET|<passphrase>`), TX power control (`POWER|<2..17>`), and instant RAM wipe (`WIPE` or holding `BOOT` for 2s).
 
 ## Building & Flashing (PlatformIO)
 

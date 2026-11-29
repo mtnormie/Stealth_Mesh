@@ -15,7 +15,7 @@ from ml.dataset import generate_synthetic_dataset, split_dataset_by_group
 from ml.features import LinkFeatures
 from ml.predict import MLLinkQualityPredictor
 from ml.train import train_logistic_model
-from monitoring.diagnostics import diagnose_network
+from monitoring.diagnostics import RelayNodeTelemetry, diagnose_network, evaluate_relay_health
 from monitoring.jammer_locator import (
     LinkTelemetrySample,
     StealthLocationRegistry,
@@ -73,6 +73,7 @@ class NetworkSandboxService:
         self._positions: dict[str, tuple[float, float]] = {}
         self._location_registry = StealthLocationRegistry()
         self._link_profiles: dict[tuple[str, str], LinkProfile] = {}
+        self._relay_telemetry: dict[str, dict[str, int]] = {}
         self._failure_detector = FailureDetector(failure_threshold=2)
         self._source = "N1"
         self._destination = "N6"
@@ -89,6 +90,7 @@ class NetworkSandboxService:
             self._positions.clear()
             self._location_registry.reset_all()
             self._link_profiles.clear()
+            self._relay_telemetry.clear()
             self._failure_detector = FailureDetector(failure_threshold=2)
 
             default_nodes = [
@@ -99,10 +101,26 @@ class NetworkSandboxService:
                 ("N5", 600.0, 400.0, True),
                 ("N6", 830.0, 260.0, True),
             ]
+            default_batts = {
+                "N1": (4150, 96, 23, 0),
+                "N2": (3990, 82, 26, 48),
+                "N3": (3870, 71, 25, 31),
+                "N4": (3760, 58, 27, 44),
+                "N5": (4040, 88, 24, 29),
+                "N6": (4120, 94, 23, 0),
+            }
             for node_id, x, y, available in default_nodes:
                 self._network.add_node(Node(node_id, available=available))
                 beacon = self._location_registry.create_one_time_beacon(node_id, x, y)
                 self._positions[node_id] = self._location_registry.register_beacon(beacon)
+                bmv, bpct, tc, rcnt = default_batts[node_id]
+                self._relay_telemetry[node_id] = {
+                    "battery_mv": bmv,
+                    "battery_pct": bpct,
+                    "temp_c": tc,
+                    "relay_count": rcnt,
+                    "last_seen_age_sec": 0,
+                }
 
             # Upper path N1 -> N2 -> N4 -> N6 (low nominal cost, healthy)
             self._set_link_unlocked("N1", "N2", cost=1.0, loss_probability=0.02, latency_ms=40.0, rssi_dbm=-70.0, snr_db=10.0)
@@ -130,6 +148,7 @@ class NetworkSandboxService:
             self._positions.clear()
             self._location_registry.reset_all()
             self._link_profiles.clear()
+            self._relay_telemetry.clear()
             self._failure_detector = FailureDetector(failure_threshold=2)
             self._source = ""
             self._destination = ""
@@ -221,6 +240,45 @@ class NetworkSandboxService:
             self._positions[clean_id] = self._location_registry.register_beacon(
                 beacon, allow_admin_relock=True
             )
+            return self._snapshot_unlocked()
+
+    def update_node_telemetry(
+        self,
+        node_id: str,
+        *,
+        battery_mv: int | None = None,
+        battery_pct: int | None = None,
+        temp_c: int | None = None,
+        relay_count: int | None = None,
+        last_seen_age_sec: int | None = None,
+    ) -> dict[str, object]:
+        """Update battery, enclosure temperature, and relay counters for technician monitoring."""
+        with self._lock:
+            clean_id = _validate_node_id(node_id)
+            if clean_id not in self._network.nodes:
+                raise ValueError(f"unknown node: {clean_id}")
+            cur = self._relay_telemetry.setdefault(
+                clean_id,
+                {
+                    "battery_mv": 3950,
+                    "battery_pct": 80,
+                    "temp_c": 24,
+                    "relay_count": 0,
+                    "last_seen_age_sec": 0,
+                },
+            )
+            if battery_mv is not None:
+                cur["battery_mv"] = max(0, min(5000, int(battery_mv)))
+            if battery_pct is not None:
+                cur["battery_pct"] = max(0, min(100, int(battery_pct)))
+            elif battery_mv is not None and battery_mv > 0:
+                cur["battery_pct"] = max(0, min(100, int((cur["battery_mv"] - 3250) * 100 // 930)))
+            if temp_c is not None:
+                cur["temp_c"] = max(-55, min(120, int(temp_c)))
+            if relay_count is not None:
+                cur["relay_count"] = max(0, int(relay_count))
+            if last_seen_age_sec is not None:
+                cur["last_seen_age_sec"] = max(0, int(last_seen_age_sec))
             return self._snapshot_unlocked()
 
     def simulate_jammer(
@@ -546,16 +604,45 @@ class NetworkSandboxService:
 
     def _snapshot_unlocked(self) -> dict[str, object]:
         diag = diagnose_network(self._network, failure_detector=self._failure_detector)
-        nodes_list = [
-            {
-                "node_id": node_id,
-                "available": node.available,
-                "x": self._positions.get(node_id, (100.0, 100.0))[0],
-                "y": self._positions.get(node_id, (100.0, 100.0))[1],
-                "beacon_locked": self._location_registry.is_locked(node_id),
-            }
-            for node_id, node in sorted(self._network.nodes.items())
-        ]
+        nodes_list = []
+        relay_reports = []
+        for node_id, node in sorted(self._network.nodes.items()):
+            px, py = self._positions.get(node_id, (100.0, 100.0))
+            raw_tlm = self._relay_telemetry.get(
+                node_id,
+                {
+                    "battery_mv": 3950,
+                    "battery_pct": 80,
+                    "temp_c": 24,
+                    "relay_count": 0,
+                    "last_seen_age_sec": 0,
+                },
+            )
+            health = evaluate_relay_health(
+                RelayNodeTelemetry(
+                    node_id=node_id,
+                    available=node.available,
+                    battery_mv=raw_tlm["battery_mv"],
+                    battery_pct=raw_tlm["battery_pct"],
+                    temp_c=raw_tlm["temp_c"],
+                    relay_count=raw_tlm["relay_count"],
+                    last_seen_age_sec=raw_tlm["last_seen_age_sec"],
+                )
+            )
+            relay_reports.append({**health, "x": px, "y": py})
+            nodes_list.append(
+                {
+                    "node_id": node_id,
+                    "available": node.available,
+                    "x": px,
+                    "y": py,
+                    "beacon_locked": self._location_registry.is_locked(node_id),
+                    "battery_pct": health["battery_pct"],
+                    "voltage_v": health["voltage_v"],
+                    "temp_c": health["temp_c"],
+                    "health_status": health["status"],
+                }
+            )
         links_list = []
         telemetry_samples: list[LinkTelemetrySample] = []
         for (u, v), prof in sorted(self._link_profiles.items()):
@@ -596,6 +683,12 @@ class NetworkSandboxService:
         return {
             "nodes": nodes_list,
             "links": links_list,
+            "relay_fleet": {
+                "healthy_count": sum(1 for r in relay_reports if r["status"] == "healthy"),
+                "warning_count": sum(1 for r in relay_reports if r["status"] in ("low_battery", "thermal_warning")),
+                "replace_count": sum(1 for r in relay_reports if r["status"] == "offline_replace"),
+                "nodes": relay_reports,
+            },
             "diagnostics": {
                 "total_nodes": diag.total_nodes,
                 "available_nodes": diag.available_nodes,

@@ -149,6 +149,44 @@ class DijkstraTests(unittest.TestCase):
         # Adaptive ML + Failover router diverts via the lower path N1 -> N3 -> N5 -> N6
         self.assertEqual(jammed_state["routing"]["ml_route"], ["N1", "N3", "N5", "N6"])
 
+    def test_relay_fleet_health_telemetry_and_bridge_ingestion(self) -> None:
+        from app.services.group_service import GroupService
+        from app.services.status_service import NetworkSandboxService
+        from monitoring.diagnostics import RelayNodeTelemetry, evaluate_relay_health
+        from radio.hardware_bridge import HardwareNodeBridge
+
+        ok = evaluate_relay_health(RelayNodeTelemetry("R-01", available=True, battery_mv=4010, battery_pct=86, temp_c=24))
+        self.assertEqual(ok["status"], "healthy")
+
+        low = evaluate_relay_health(RelayNodeTelemetry("R-02", available=True, battery_mv=3410, battery_pct=12, temp_c=26))
+        self.assertEqual(low["status"], "low_battery")
+        self.assertIn("ЗАМІНА АКБ", str(low["action_uk"]))
+
+        hot = evaluate_relay_health(RelayNodeTelemetry("R-03", available=True, battery_mv=3900, battery_pct=74, temp_c=73))
+        self.assertEqual(hot["status"], "thermal_warning")
+
+        dead = evaluate_relay_health(RelayNodeTelemetry("R-04", available=False, battery_mv=3900, battery_pct=74))
+        self.assertEqual(dead["status"], "offline_replace")
+
+        sandbox = NetworkSandboxService(seed=42)
+        st = sandbox.update_node_telemetry("N2", battery_mv=3400, battery_pct=11, temp_c=28, relay_count=65)
+        fleet = st["relay_fleet"]
+        self.assertEqual(fleet["warning_count"], 1)  # type: ignore[index]
+        self.assertEqual(fleet["healthy_count"], 5)  # type: ignore[index]
+
+        st2 = sandbox.toggle_node("N4", available=False)
+        self.assertEqual(st2["relay_fleet"]["replace_count"], 1)  # type: ignore[index]
+
+        bridge = HardwareNodeBridge(GroupService(), sandbox)
+        bridge._handle_serial_line(
+            '{"event":"telemetry","src":"R-09","hops":2,"rssi":-79,"snr":6.5,"raw":"TLM|Relay-9|3390|10|31|112"}'
+        )
+        final_state = sandbox.get_state()
+        r09 = next(n for n in final_state["relay_fleet"]["nodes"] if n["node_id"] == "R-09")  # type: ignore[index]
+        self.assertEqual(r09["status"], "low_battery")
+        self.assertEqual(r09["battery_pct"], 10)
+        self.assertEqual(r09["relay_count"], 112)
+
 
 if __name__ == "__main__":
     unittest.main()
