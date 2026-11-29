@@ -16,6 +16,7 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
+from app.services.admin_live_service import LiveAdminService
 from app.services.group_service import GroupService
 from app.services.message_service import MeshMessageService
 from app.services.status_service import NetworkSandboxService
@@ -28,11 +29,13 @@ from radio.hardware_bridge import HardwareNodeBridge
 _SERVICE = GroupService()
 _SERVICE.ensure_group("mesh-default", "Тактичний ефір Mesh (868 МГц)")
 _SANDBOX = NetworkSandboxService()
-_HW_BRIDGE = HardwareNodeBridge(_SERVICE, _SANDBOX)
+_ADMIN_LIVE = LiveAdminService()
+_HW_BRIDGE = HardwareNodeBridge(_SERVICE, _SANDBOX, admin_live_service=_ADMIN_LIVE)
 _MESH_MESSAGES = MeshMessageService(_SERVICE, _SANDBOX, _HW_BRIDGE)
 
 _HOST_RE = re.compile(r"^([A-Za-z0-9._-]+)(?::(\d{1,5}))?$")
 _DEFAULT_ADMIN_TOKEN = secrets.token_urlsafe(24)
+_DEFAULT_GATEWAY_TOKEN = secrets.token_urlsafe(24)
 _RATE_LOCK = threading.Lock()
 _POST_HISTORY: OrderedDict[str, deque[float]] = OrderedDict()
 _RATE_LIMIT_MAX_POSTS = 60
@@ -95,11 +98,23 @@ class _Handler(BaseHTTPRequestHandler):
         token = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else self.headers.get("X-Admin-Token", "").strip()
         return bool(token) and hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
+    def _is_gateway_authorized(self) -> bool:
+        if self._is_admin_authorized():
+            return True
+        env_gw = os.environ.get("STEALTH_MESH_GATEWAY_TOKEN", "").strip()
+        if not env_gw and self._is_loopback():
+            return True
+        expected = env_gw or _DEFAULT_GATEWAY_TOKEN
+        gw_tok = self.headers.get("X-Gateway-Token", "").strip()
+        return bool(gw_tok) and hmac.compare_digest(gw_tok.encode("utf-8"), expected.encode("utf-8"))
+
     def _is_group_authorized(self, group_id: str) -> bool:
+        if self._is_loopback():
+            return True
         group_token = self.headers.get("X-Group-Token", "").strip()
         if group_token:
             return _SERVICE.verify_member_token(group_id, group_token)
-        return self._is_loopback()
+        return False
 
     def _base_url(self) -> str:
         lan_ip = detect_lan_ip()
@@ -163,10 +178,14 @@ class _Handler(BaseHTTPRequestHandler):
             elif parsed.path == "/icon.svg":
                 self._send(200, APP_ICON_SVG.encode("utf-8"), "image/svg+xml; charset=utf-8")
             elif parsed.path in ("/admin", "/network"):
+                # Serve static zero-data UI shell so remote admins can enter X-Admin-Token in browser;
+                # all sensitive state (/api/admin/*, /api/network/state) strictly enforces _is_admin_authorized().
+                self._send(200, NETWORK_VIEW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            elif parsed.path == "/api/admin/live":
                 if not self._is_admin_authorized():
                     self._json(401, {"error": "admin authorization required"})
                     return
-                self._send(200, NETWORK_VIEW_HTML.encode("utf-8"), "text/html; charset=utf-8")
+                self._json(200, _ADMIN_LIVE.get_live_state(local_hw_status=_HW_BRIDGE.get_status()))
             elif parsed.path == "/api/network/state":
                 if not self._is_admin_authorized():
                     self._json(401, {"error": "admin authorization required"})
@@ -200,6 +219,12 @@ class _Handler(BaseHTTPRequestHandler):
                     self._json(403, {"error": "group membership token required"})
                     return
                 self._json(200, _SERVICE.list_messages(gid))
+            elif parsed.path == "/api/groups/members":
+                gid = query.get("group_id", [""])[0]
+                if not self._is_group_authorized(gid):
+                    self._json(403, {"error": "group membership token required"})
+                    return
+                self._json(200, _SERVICE.list_members(gid))
             elif parsed.path == "/qr":
                 data = query.get("data", [""])[0]
                 if not data or len(data) > 2048:
@@ -240,13 +265,23 @@ class _Handler(BaseHTTPRequestHandler):
                 self._json(403, {"error": "origin mismatch"})
                 return
 
-        if path.startswith("/api/network/") or path in (
-            "/api/groups/rotate",
-            "/api/groups/quarantine",
-            "/api/groups/quarantine/release",
-            "/api/hardware/connect",
-            "/api/hardware/beacon",
-            "/api/beacon",
+        if path == "/api/admin/gateway/report":
+            if not self._is_gateway_authorized():
+                self._json(401, {"error": "gateway authorization required"})
+                return
+        elif (
+            path.startswith("/api/network/")
+            or path.startswith("/api/admin/")
+            or path in (
+                "/api/groups/rotate",
+                "/api/groups/quarantine",
+                "/api/groups/quarantine/release",
+                "/api/hardware/connect",
+                "/api/hardware/secret",
+                "/api/hardware/stealth",
+                "/api/hardware/beacon",
+                "/api/beacon",
+            )
         ):
             if not self._is_admin_authorized():
                 self._json(401, {"error": "admin authorization required"})
@@ -256,6 +291,17 @@ class _Handler(BaseHTTPRequestHandler):
             data = self._read_json()
             if path == "/api/groups":
                 result: object = _SERVICE.create_group(_require_str(data, "name"))
+            elif path == "/api/groups/code":
+                code = _require_str(data, "code")
+                raw_name = data.get("name")
+                if raw_name is not None and not isinstance(raw_name, str):
+                    raise TypeError("name must be a string or null")
+                raw_cs = data.get("callsign")
+                if raw_cs is not None and not isinstance(raw_cs, str):
+                    raise TypeError("callsign must be a string or null")
+                grp = _SERVICE.join_or_create_by_code(code, name=raw_name, member_callsign=raw_cs)
+                hw_ok = _HW_BRIDGE.provision_secret(grp["code"])
+                result = {**grp, "hardware_key_provisioned": hw_ok}
             elif path == "/api/groups/rotate":
                 purge = data.get("purge_previous", False)
                 if not isinstance(purge, bool):
@@ -332,6 +378,18 @@ class _Handler(BaseHTTPRequestHandler):
                     _require_float(data, "y", 200.0),
                     auto_link_radius=_require_float(data, "auto_link_radius", 290.0),
                 )
+            elif path == "/api/network/node/telemetry":
+                bmv = int(_require_float(data, "battery_mv", 3400.0)) if data.get("battery_mv") is not None else None
+                bpct = int(_require_float(data, "battery_pct", 14.0)) if data.get("battery_pct") is not None else None
+                tc = int(_require_float(data, "temp_c", 25.0)) if data.get("temp_c") is not None else None
+                rcnt = int(_require_float(data, "relay_count", 0.0)) if data.get("relay_count") is not None else None
+                result = _SANDBOX.update_node_telemetry(
+                    _require_str(data, "node_id"),
+                    battery_mv=bmv,
+                    battery_pct=bpct,
+                    temp_c=tc,
+                    relay_count=rcnt,
+                )
             elif path == "/api/network/node/toggle":
                 avail = data.get("available")
                 if avail is not None and not isinstance(avail, bool):
@@ -387,8 +445,73 @@ class _Handler(BaseHTTPRequestHandler):
                     serial_port=serial_port,
                     http_node_url=http_node_url,
                 )
+            elif path == "/api/hardware/secret":
+                sec = _require_str(data, "secret")
+                result = {"provisioned": _HW_BRIDGE.provision_secret(sec)}
+            elif path == "/api/hardware/stealth":
+                ghost_mode = data.get("ghost_mode")
+                if ghost_mode is not None and not isinstance(ghost_mode, bool):
+                    raise TypeError("ghost_mode must be a boolean or null")
+                tx_dbm = data.get("tx_dbm")
+                if tx_dbm is not None and (isinstance(tx_dbm, bool) or not isinstance(tx_dbm, (int, float))):
+                    raise TypeError("tx_dbm must be a number between 2 and 17")
+                rf_profile = data.get("rf_profile")
+                if rf_profile is not None and (isinstance(rf_profile, bool) or not isinstance(rf_profile, (str, int))):
+                    raise TypeError("rf_profile must be a string or integer")
+                tod_enabled = data.get("tod_enabled")
+                if tod_enabled is not None and not isinstance(tod_enabled, bool):
+                    raise TypeError("tod_enabled must be a boolean or null")
+                unix_time = data.get("unix_time")
+                if unix_time is not None and (isinstance(unix_time, bool) or not isinstance(unix_time, (int, float))):
+                    raise TypeError("unix_time must be a number or null")
+                result = _HW_BRIDGE.configure_stealth(
+                    ghost_mode=ghost_mode,
+                    tx_dbm=int(tx_dbm) if tx_dbm is not None else None,
+                    rf_profile=rf_profile,
+                    tod_enabled=tod_enabled,
+                    unix_time=int(unix_time) if unix_time is not None else None,
+                )
             elif path in ("/api/hardware/beacon", "/api/beacon"):
                 result = {"beacon_queued": _HW_BRIDGE.trigger_beacon()}
+            elif path == "/api/admin/probe":
+                sec_id = _require_str(data, "sector_id", default="all")
+                probe_info = _ADMIN_LIVE.start_lpi_probe(sector_id=sec_id)
+                local_sent = _HW_BRIDGE.trigger_lpi_probe(str(probe_info["probe_nonce"]))
+                result = {
+                    **probe_info,
+                    "local_usb_dispatched": local_sent,
+                    "live": _ADMIN_LIVE.get_live_state(local_hw_status=_HW_BRIDGE.get_status()),
+                }
+            elif path == "/api/admin/quorum/init":
+                k_val = int(_require_float(data, "threshold", 2.0))
+                n_val = int(_require_float(data, "total_shares", 3.0))
+                keep_sec = _require_float(data, "keep_unlocked_sec", 0.0)
+                result = _ADMIN_LIVE.vault.initialize_quorum(k_val, n_val, keep_unlocked_sec=keep_sec)
+            elif path == "/api/admin/quorum/unlock":
+                raw_shares = data.get("shares")
+                if not isinstance(raw_shares, list) or not all(isinstance(s, str) for s in raw_shares):
+                    raise TypeError("shares must be a list of share strings")
+                sec_id = _require_str(data, "sector_id", default="all")
+                ttl = _require_float(data, "ttl_sec", 900.0)
+                result = _ADMIN_LIVE.vault.unlock(raw_shares, sector_id=sec_id, ttl_sec=ttl)
+            elif path == "/api/admin/quorum/lock":
+                result = _ADMIN_LIVE.vault.lock()
+            elif path == "/api/admin/node/location":
+                raw_shares = data.get("shares")
+                if raw_shares is not None and (not isinstance(raw_shares, list) or not all(isinstance(s, str) for s in raw_shares)):
+                    raise TypeError("shares must be a list of strings or null")
+                result = _ADMIN_LIVE.register_node_location(
+                    _require_str(data, "node_id"),
+                    lat=_require_float(data, "lat", 0.0),
+                    lon=_require_float(data, "lon", 0.0),
+                    sector_id=_require_str(data, "sector_id", default="sector-default"),
+                    label=_require_str(data, "label", default=""),
+                    share_tokens=raw_shares,
+                )
+            elif path == "/api/admin/clear":
+                result = _ADMIN_LIVE.clear_stale_unregistered()
+            elif path == "/api/admin/gateway/report":
+                result = _ADMIN_LIVE.ingest_gateway_report(data)
             else:
                 self._json(404, {"error": "not found"})
                 return
@@ -430,7 +553,7 @@ class _Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
+            "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'",
         )
         self.end_headers()
         self.wfile.write(body)

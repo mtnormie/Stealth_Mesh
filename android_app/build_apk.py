@@ -48,10 +48,13 @@ def build_binary_manifest() -> bytes:
         "manifest",
         "package",
         "ua.stealthmesh.tactical",
-        "1.0.0-emcon",
+        "1.1.1-emcon",
         "uses-sdk",
+        "uses-permission",
+        "android.permission.CAMERA",
         "uses-feature",
         "android.hardware.usb.host",
+        "android.hardware.camera",
         "application",
         "Stealth Mesh (UA/EN)",
         "activity",
@@ -175,8 +178,8 @@ def build_binary_manifest() -> bytes:
                 2,
                 "manifest",
                 [
-                    make_attr(NS_URI, "versionCode", TYPE_IntDec, 2),
-                    make_attr(NS_URI, "versionName", TYPE_String, str_idx["1.0.0-emcon"], "1.0.0-emcon"),
+                    make_attr(NS_URI, "versionCode", TYPE_IntDec, 4),
+                    make_attr(NS_URI, "versionName", TYPE_String, str_idx["1.1.1-emcon"], "1.1.1-emcon"),
                     make_attr(NO_IDX, "package", TYPE_String, str_idx["ua.stealthmesh.tactical"], "ua.stealthmesh.tactical"),
                 ],
             ),
@@ -190,6 +193,14 @@ def build_binary_manifest() -> bytes:
             ),
             end_el(4, "uses-sdk"),
             start_el(
+                5,
+                "uses-permission",
+                [
+                    make_attr(NS_URI, "name", TYPE_String, str_idx["android.permission.CAMERA"], "android.permission.CAMERA"),
+                ],
+            ),
+            end_el(5, "uses-permission"),
+            start_el(
                 6,
                 "uses-feature",
                 [
@@ -198,6 +209,15 @@ def build_binary_manifest() -> bytes:
                 ],
             ),
             end_el(6, "uses-feature"),
+            start_el(
+                7,
+                "uses-feature",
+                [
+                    make_attr(NS_URI, "name", TYPE_String, str_idx["android.hardware.camera"], "android.hardware.camera"),
+                    make_attr(NS_URI, "required", TYPE_IntBool, 0),
+                ],
+            ),
+            end_el(7, "uses-feature"),
             start_el(
                 9,
                 "application",
@@ -298,202 +318,771 @@ def _uleb128(val: int) -> bytes:
     return bytes(out)
 
 
+def _shorty_char(type_desc: str) -> str:
+    return "L" if (type_desc.startswith("L") or type_desc.startswith("[")) else type_desc
+
+
+class _DalvikMethodBuilder:
+    """Symbolic label-resolving Dalvik bytecode builder for a single method."""
+
+    def __init__(self, registers_size: int, ins_size: int) -> None:
+        self.registers_size = registers_size
+        self.ins_size = ins_size
+        self.outs_size = 0
+        self._items: list[tuple[str, tuple[object, ...]]] = []
+        self._labels: dict[str, int] = {}
+
+    def label(self, name: str) -> None:
+        self._items.append(("label", (name,)))
+
+    def raw(self, data: bytes) -> None:
+        assert len(data) % 2 == 0
+        self._items.append(("raw", (data,)))
+
+    def return_void(self) -> None:
+        self.raw(struct.pack("<BB", 0x0E, 0x00))
+
+    def return_val(self, reg: int) -> None:
+        self.raw(struct.pack("<BB", 0x0F, reg))
+
+    def return_obj(self, reg: int) -> None:
+        self.raw(struct.pack("<BB", 0x11, reg))
+
+    def move_result(self, reg: int) -> None:
+        self.raw(struct.pack("<BB", 0x0A, reg))
+
+    def move_result_obj(self, reg: int) -> None:
+        self.raw(struct.pack("<BB", 0x0C, reg))
+
+    def move_obj(self, dst: int, src: int) -> None:
+        assert 0 <= dst <= 15 and 0 <= src <= 15
+        self.raw(struct.pack("<BB", 0x07, ((src & 0xF) << 4) | (dst & 0xF)))
+
+    def array_len(self, dst: int, arr_reg: int) -> None:
+        assert 0 <= dst <= 15 and 0 <= arr_reg <= 15
+        self.raw(struct.pack("<BB", 0x21, ((arr_reg & 0xF) << 4) | (dst & 0xF)))
+
+    def const4(self, dst: int, val: int) -> None:
+        assert 0 <= dst <= 15 and -8 <= val <= 7
+        self.raw(struct.pack("<BB", 0x12, ((val & 0xF) << 4) | (dst & 0xF)))
+
+    def const16(self, dst: int, val: int) -> None:
+        self.raw(struct.pack("<BBh", 0x13, dst, val))
+
+    def const32(self, dst: int, val: int) -> None:
+        self.raw(struct.pack("<BBI", 0x14, dst, val & 0xFFFFFFFF))
+
+    def const_string(self, dst: int, str_id: int) -> None:
+        self.raw(struct.pack("<BBH", 0x1A, dst, str_id))
+
+    def check_cast(self, reg: int, type_id: int) -> None:
+        self.raw(struct.pack("<BBH", 0x1F, reg, type_id))
+
+    def new_instance(self, dst: int, type_id: int) -> None:
+        self.raw(struct.pack("<BBH", 0x22, dst, type_id))
+
+    def new_array(self, dst: int, size_reg: int, type_id: int) -> None:
+        assert 0 <= dst <= 15 and 0 <= size_reg <= 15
+        self.raw(struct.pack("<BBH", 0x23, ((size_reg & 0xF) << 4) | (dst & 0xF), type_id))
+
+    def aput_obj(self, src: int, arr_reg: int, idx_reg: int) -> None:
+        self.raw(struct.pack("<BBBB", 0x4D, src, arr_reg, idx_reg))
+
+    def sget_obj(self, dst: int, field_id: int) -> None:
+        self.raw(struct.pack("<BBH", 0x62, dst, field_id))
+
+    def iget_obj(self, dst: int, obj_reg: int, field_id: int) -> None:
+        assert 0 <= dst <= 15 and 0 <= obj_reg <= 15
+        self.raw(struct.pack("<BBH", 0x54, ((obj_reg & 0xF) << 4) | (dst & 0xF), field_id))
+
+    def iput_obj(self, src: int, obj_reg: int, field_id: int) -> None:
+        assert 0 <= src <= 15 and 0 <= obj_reg <= 15
+        self.raw(struct.pack("<BBH", 0x5B, ((obj_reg & 0xF) << 4) | (src & 0xF), field_id))
+
+    def add_int_lit8(self, dst: int, src: int, lit8: int) -> None:
+        self.raw(struct.pack("<BBBb", 0xD8, dst, src, lit8))
+
+    def goto16(self, target_label: str) -> None:
+        self._items.append(("br20t", (0x29, target_label)))
+
+    def if_eqz(self, reg: int, target_label: str) -> None:
+        self._items.append(("br21t", (0x38, reg, target_label)))
+
+    def if_nez(self, reg: int, target_label: str) -> None:
+        self._items.append(("br21t", (0x39, reg, target_label)))
+
+    def if_ltz(self, reg: int, target_label: str) -> None:
+        self._items.append(("br21t", (0x3A, reg, target_label)))
+
+    def if_lez(self, reg: int, target_label: str) -> None:
+        self._items.append(("br21t", (0x3B, reg, target_label)))
+
+    def if_ne(self, reg_a: int, reg_b: int, target_label: str) -> None:
+        assert 0 <= reg_a <= 15 and 0 <= reg_b <= 15
+        self._items.append(("br22t", (0x33, reg_a, reg_b, target_label)))
+
+    def if_ge(self, reg_a: int, reg_b: int, target_label: str) -> None:
+        assert 0 <= reg_a <= 15 and 0 <= reg_b <= 15
+        self._items.append(("br22t", (0x35, reg_a, reg_b, target_label)))
+
+    def invoke_35c(self, op: int, method_id: int, regs: list[int]) -> None:
+        assert 0 <= len(regs) <= 5
+        for r in regs:
+            assert 0 <= r <= 15 and r < self.registers_size
+        if len(regs) > self.outs_size:
+            self.outs_size = len(regs)
+        padded = regs + [0] * (5 - len(regs))
+        b1 = ((len(regs) & 0xF) << 4) | (padded[4] & 0xF)
+        reg_word = (
+            ((padded[3] & 0xF) << 12)
+            | ((padded[2] & 0xF) << 8)
+            | ((padded[1] & 0xF) << 4)
+            | (padded[0] & 0xF)
+        )
+        self.raw(struct.pack("<BBHH", op, b1, method_id, reg_word))
+
+    def invoke_range(self, op: int, method_id: int, start_reg: int, count: int) -> None:
+        assert start_reg >= 0 and (start_reg + count) <= self.registers_size
+        if count > self.outs_size:
+            self.outs_size = count
+        self.raw(struct.pack("<BBHH", op, count, method_id, start_reg))
+
+    def assemble_code_item(self) -> bytes:
+        word_pos = 0
+        for kind, args in self._items:
+            if kind == "label":
+                lbl = str(args[0])
+                assert lbl not in self._labels, f"duplicate label {lbl}"
+                self._labels[lbl] = word_pos
+            elif kind == "raw":
+                word_pos += len(args[0]) // 2  # type: ignore[arg-type]
+            else:
+                word_pos += 2  # br20t, br21t, br22t are all 2 code-units (4 bytes)
+
+        out = bytearray()
+        cur_word = 0
+        for kind, args in self._items:
+            if kind == "label":
+                continue
+            if kind == "raw":
+                chunk = args[0]  # type: ignore[assignment]
+                out += chunk  # type: ignore[operator]
+                cur_word += len(chunk) // 2  # type: ignore[arg-type]
+            elif kind == "br20t":
+                op, lbl = int(args[0]), str(args[1])  # type: ignore[arg-type]
+                rel = self._labels[lbl] - cur_word
+                assert rel != 0
+                out += struct.pack("<BBh", op, 0, rel)
+                cur_word += 2
+            elif kind == "br21t":
+                op, reg, lbl = int(args[0]), int(args[1]), str(args[2])  # type: ignore[arg-type]
+                rel = self._labels[lbl] - cur_word
+                assert rel != 0
+                out += struct.pack("<BBh", op, reg, rel)
+                cur_word += 2
+            elif kind == "br22t":
+                op, ra, rb, lbl = int(args[0]), int(args[1]), int(args[2]), str(args[3])  # type: ignore[arg-type]
+                rel = self._labels[lbl] - cur_word
+                assert rel != 0
+                out += struct.pack("<BBh", op, ((rb & 0xF) << 4) | (ra & 0xF), rel)
+                cur_word += 2
+
+        header = struct.pack(
+            "<HHHHII",
+            self.registers_size,
+            self.ins_size,
+            self.outs_size,
+            0,  # tries_size
+            0,  # debug_info_off
+            len(out) // 2,
+        )
+        blob = header + bytes(out)
+        while len(blob) % 4 != 0:
+            blob += b"\x00"
+        return blob
+
+
 def build_classes_dex() -> bytes:
-    # Strings MUST be sorted lexicographically in DEX!
-    strings = sorted(
-        [
-            "<init>",
-            "Landroid/app/Activity;",
-            "Landroid/content/Context;",
-            "Landroid/os/Bundle;",
-            "Landroid/view/View;",
-            "Landroid/webkit/WebSettings;",
-            "Landroid/webkit/WebView;",
-            "Ljava/lang/Object;",
-            "Ljava/lang/String;",
-            "Lua/stealthmesh/tactical/MainActivity;",
-            "MainActivity.kt",
-            "V",
-            "VL",
-            "VZ",
-            "Z",
-            "file:///android_asset/index.html",
-            "getSettings",
-            "loadUrl",
-            "onCreate",
-            "setContentView",
-            "setDomStorageEnabled",
-            "setJavaScriptEnabled",
-        ]
-    )
-    s_idx = {s: i for i, s in enumerate(strings)}
+    """Compile MainActivity + CamChromeClient with secure-origin WebView, QR Camera & USB-C OTG."""
+    MAIN_CLS = "Lua/stealthmesh/tactical/MainActivity;"
+    CAM_CLS = "Lua/stealthmesh/tactical/CamChromeClient;"
+    JS_ANN_TYPE = "Landroid/webkit/JavascriptInterface;"
 
-    # Types MUST be sorted by their string_idx!
-    type_names = sorted(
-        [
-            "Landroid/app/Activity;",
-            "Landroid/content/Context;",
-            "Landroid/os/Bundle;",
-            "Landroid/view/View;",
-            "Landroid/webkit/WebSettings;",
-            "Landroid/webkit/WebView;",
-            "Ljava/lang/Object;",
-            "Ljava/lang/String;",
-            "Lua/stealthmesh/tactical/MainActivity;",
-            "V",
-            "Z",
-        ],
-        key=lambda t: s_idx[t],
-    )
-    t_idx = {t: i for i, t in enumerate(type_names)}
-
-    # Protos: (shorty_str, return_type, [param_types])
-    # Sorted by return_type, then param_types
-    protos = [
-        ("V", "V", []),
-        ("VL", "V", ["Landroid/content/Context;"]),
-        ("VL", "V", ["Landroid/os/Bundle;"]),
-        ("VL", "V", ["Landroid/view/View;"]),
-        ("VL", "V", ["Ljava/lang/String;"]),
-        ("VZ", "V", ["Z"]),
-        ("Landroid/webkit/WebSettings;", "Landroid/webkit/WebSettings;", []),
+    # (class_desc, field_type, field_name)
+    raw_fields = [
+        ("Landroid/graphics/Bitmap$CompressFormat;", "Landroid/graphics/Bitmap$CompressFormat;", "JPEG"),
+        (MAIN_CLS, "Landroid/hardware/usb/UsbDeviceConnection;", "conn"),
+        (MAIN_CLS, "Landroid/hardware/usb/UsbEndpoint;", "epIn"),
+        (MAIN_CLS, "Landroid/hardware/usb/UsbEndpoint;", "epOut"),
+        (MAIN_CLS, "Ljava/lang/String;", "lastQrB64"),
+        (MAIN_CLS, "[B", "rxBuf"),
     ]
-    # Wait: shorty for ()Landroid/webkit/WebSettings; is "L"! Let's include "L" in strings!
-    return _build_classes_dex_with_shorty_l()
 
+    # (class_desc, method_name, (ret_type, (param_types...)))
+    raw_methods = [
+        ("Landroid/app/Activity;", "<init>", ("V", ())),
+        ("Landroid/app/Activity;", "checkSelfPermission", ("I", ("Ljava/lang/String;",))),
+        ("Landroid/app/Activity;", "getPackageName", ("Ljava/lang/String;", ())),
+        ("Landroid/app/Activity;", "getSharedPreferences", ("Landroid/content/SharedPreferences;", ("Ljava/lang/String;", "I"))),
+        ("Landroid/app/Activity;", "getSystemService", ("Ljava/lang/Object;", ("Ljava/lang/String;",))),
+        ("Landroid/app/Activity;", "onActivityResult", ("V", ("I", "I", "Landroid/content/Intent;"))),
+        ("Landroid/app/Activity;", "onCreate", ("V", ("Landroid/os/Bundle;",))),
+        ("Landroid/app/Activity;", "requestPermissions", ("V", ("[Ljava/lang/String;", "I"))),
+        ("Landroid/app/Activity;", "setContentView", ("V", ("Landroid/view/View;",))),
+        ("Landroid/app/Activity;", "startActivityForResult", ("V", ("Landroid/content/Intent;", "I"))),
+        ("Landroid/app/PendingIntent;", "getBroadcast", ("Landroid/app/PendingIntent;", ("Landroid/content/Context;", "I", "Landroid/content/Intent;", "I"))),
+        ("Landroid/content/Intent;", "<init>", ("V", ("Ljava/lang/String;",))),
+        ("Landroid/content/Intent;", "getExtras", ("Landroid/os/Bundle;", ())),
+        ("Landroid/content/Intent;", "setPackage", ("Landroid/content/Intent;", ("Ljava/lang/String;",))),
+        ("Landroid/content/SharedPreferences;", "edit", ("Landroid/content/SharedPreferences$Editor;", ())),
+        ("Landroid/content/SharedPreferences;", "getString", ("Ljava/lang/String;", ("Ljava/lang/String;", "Ljava/lang/String;"))),
+        ("Landroid/content/SharedPreferences$Editor;", "clear", ("Landroid/content/SharedPreferences$Editor;", ())),
+        ("Landroid/content/SharedPreferences$Editor;", "commit", ("Z", ())),
+        ("Landroid/content/SharedPreferences$Editor;", "putString", ("Landroid/content/SharedPreferences$Editor;", ("Ljava/lang/String;", "Ljava/lang/String;"))),
+        ("Landroid/graphics/Bitmap;", "compress", ("Z", ("Landroid/graphics/Bitmap$CompressFormat;", "I", "Ljava/io/OutputStream;"))),
+        ("Landroid/hardware/usb/UsbDevice;", "getInterface", ("Landroid/hardware/usb/UsbInterface;", ("I",))),
+        ("Landroid/hardware/usb/UsbDevice;", "getInterfaceCount", ("I", ())),
+        ("Landroid/hardware/usb/UsbDeviceConnection;", "bulkTransfer", ("I", ("Landroid/hardware/usb/UsbEndpoint;", "[B", "I", "I"))),
+        ("Landroid/hardware/usb/UsbDeviceConnection;", "claimInterface", ("Z", ("Landroid/hardware/usb/UsbInterface;", "Z"))),
+        ("Landroid/hardware/usb/UsbDeviceConnection;", "close", ("V", ())),
+        ("Landroid/hardware/usb/UsbDeviceConnection;", "controlTransfer", ("I", ("I", "I", "I", "I", "[B", "I", "I"))),
+        ("Landroid/hardware/usb/UsbEndpoint;", "getDirection", ("I", ())),
+        ("Landroid/hardware/usb/UsbEndpoint;", "getType", ("I", ())),
+        ("Landroid/hardware/usb/UsbInterface;", "getEndpoint", ("Landroid/hardware/usb/UsbEndpoint;", ("I",))),
+        ("Landroid/hardware/usb/UsbInterface;", "getEndpointCount", ("I", ())),
+        ("Landroid/hardware/usb/UsbManager;", "getDeviceList", ("Ljava/util/HashMap;", ())),
+        ("Landroid/hardware/usb/UsbManager;", "hasPermission", ("Z", ("Landroid/hardware/usb/UsbDevice;",))),
+        ("Landroid/hardware/usb/UsbManager;", "openDevice", ("Landroid/hardware/usb/UsbDeviceConnection;", ("Landroid/hardware/usb/UsbDevice;",))),
+        ("Landroid/hardware/usb/UsbManager;", "requestPermission", ("V", ("Landroid/hardware/usb/UsbDevice;", "Landroid/app/PendingIntent;"))),
+        ("Landroid/os/Bundle;", "get", ("Ljava/lang/Object;", ("Ljava/lang/String;",))),
+        ("Landroid/util/Base64;", "encodeToString", ("Ljava/lang/String;", ("[B", "I"))),
+        ("Landroid/webkit/PermissionRequest;", "getResources", ("[Ljava/lang/String;", ())),
+        ("Landroid/webkit/PermissionRequest;", "grant", ("V", ("[Ljava/lang/String;",))),
+        ("Landroid/webkit/WebChromeClient;", "<init>", ("V", ())),
+        ("Landroid/webkit/WebSettings;", "setAllowFileAccess", ("V", ("Z",))),
+        ("Landroid/webkit/WebSettings;", "setDomStorageEnabled", ("V", ("Z",))),
+        ("Landroid/webkit/WebSettings;", "setJavaScriptEnabled", ("V", ("Z",))),
+        ("Landroid/webkit/WebSettings;", "setMediaPlaybackRequiresUserGesture", ("V", ("Z",))),
+        ("Landroid/webkit/WebView;", "<init>", ("V", ("Landroid/content/Context;",))),
+        ("Landroid/webkit/WebView;", "addJavascriptInterface", ("V", ("Ljava/lang/Object;", "Ljava/lang/String;"))),
+        ("Landroid/webkit/WebView;", "getSettings", ("Landroid/webkit/WebSettings;", ())),
+        ("Landroid/webkit/WebView;", "loadUrl", ("V", ("Ljava/lang/String;",))),
+        ("Landroid/webkit/WebView;", "setWebChromeClient", ("V", ("Landroid/webkit/WebChromeClient;",))),
+        ("Ljava/io/ByteArrayOutputStream;", "<init>", ("V", ())),
+        ("Ljava/io/ByteArrayOutputStream;", "toByteArray", ("[B", ())),
+        ("Ljava/lang/String;", "<init>", ("V", ("[B", "I", "I"))),
+        ("Ljava/lang/String;", "getBytes", ("[B", ())),
+        ("Ljava/util/Collection;", "iterator", ("Ljava/util/Iterator;", ())),
+        ("Ljava/util/HashMap;", "values", ("Ljava/util/Collection;", ())),
+        ("Ljava/util/Iterator;", "hasNext", ("Z", ())),
+        ("Ljava/util/Iterator;", "next", ("Ljava/lang/Object;", ())),
+        # CamChromeClient own methods
+        (CAM_CLS, "<init>", ("V", ())),
+        (CAM_CLS, "onPermissionRequest", ("V", ("Landroid/webkit/PermissionRequest;",))),
+        # MainActivity own methods
+        (MAIN_CLS, "<init>", ("V", ())),
+        (MAIN_CLS, "captureQrPhoto", ("Z", ())),
+        (MAIN_CLS, "connectUsb", ("I", ())),
+        (MAIN_CLS, "isConnected", ("Z", ())),
+        (MAIN_CLS, "loadSecret", ("Ljava/lang/String;", ())),
+        (MAIN_CLS, "onActivityResult", ("V", ("I", "I", "Landroid/content/Intent;"))),
+        (MAIN_CLS, "onCreate", ("V", ("Landroid/os/Bundle;",))),
+        (MAIN_CLS, "pollQrPhoto", ("Ljava/lang/String;", ())),
+        (MAIN_CLS, "pollRead", ("Ljava/lang/String;", ())),
+        (MAIN_CLS, "requestCameraPermission", ("Z", ())),
+        (MAIN_CLS, "sendLine", ("Z", ("Ljava/lang/String;",))),
+        (MAIN_CLS, "storeSecret", ("Z", ("Ljava/lang/String;",))),
+        (MAIN_CLS, "wipeSecrets", ("Z", ())),
+    ]
 
-def _build_classes_dex_with_shorty_l() -> bytes:
-    strings = sorted(
-        [
-            "<init>",
-            "L",
-            "Landroid/app/Activity;",
-            "Landroid/content/Context;",
-            "Landroid/os/Bundle;",
-            "Landroid/view/View;",
-            "Landroid/webkit/WebSettings;",
-            "Landroid/webkit/WebView;",
-            "Ljava/lang/Object;",
-            "Ljava/lang/String;",
-            "Lua/stealthmesh/tactical/MainActivity;",
-            "MainActivity.kt",
-            "V",
-            "VL",
-            "VZ",
-            "Z",
-            "file:///android_asset/index.html",
-            "getSettings",
-            "loadUrl",
-            "onCreate",
-            "setContentView",
-            "setDomStorageEnabled",
-            "setJavaScriptEnabled",
-        ]
-    )
+    proto_set: set[tuple[str, tuple[str, ...]]] = {m[2] for m in raw_methods}
+    type_set: set[str] = {JS_ANN_TYPE, "Ljava/lang/Object;", "[Ljava/lang/String;"}
+    string_set: set[str] = {
+        "",
+        "AndroidUsbBridge",
+        "MainActivity.kt",
+        "WIPE\n",
+        "android.media.action.IMAGE_CAPTURE",
+        "android.permission.CAMERA",
+        "data",
+        "file:///android_asset/index.html",
+        "sec",
+        "smsh_vault",
+        "ua.stealthmesh.USB_PERMISSION",
+        "usb",
+    }
+
+    for cls_d, f_type, f_name in raw_fields:
+        type_set.add(cls_d)
+        type_set.add(f_type)
+        string_set.add(f_name)
+
+    for cls_d, m_name, (ret_t, params) in raw_methods:
+        type_set.add(cls_d)
+        type_set.add(ret_t)
+        string_set.add(m_name)
+        for pt in params:
+            type_set.add(pt)
+        shorty = _shorty_char(ret_t) + "".join(_shorty_char(pt) for pt in params)
+        string_set.add(shorty)
+
+    string_set.update(type_set)
+    strings = sorted(string_set)
     s_idx = {s: i for i, s in enumerate(strings)}
 
-    type_names = sorted(
-        [
-            "Landroid/app/Activity;",
-            "Landroid/content/Context;",
-            "Landroid/os/Bundle;",
-            "Landroid/view/View;",
-            "Landroid/webkit/WebSettings;",
-            "Landroid/webkit/WebView;",
-            "Ljava/lang/Object;",
-            "Ljava/lang/String;",
-            "Lua/stealthmesh/tactical/MainActivity;",
-            "V",
-            "Z",
-        ],
-        key=lambda t: s_idx[t],
-    )
+    type_names = sorted(type_set, key=lambda t: s_idx[t])
     t_idx = {t: i for i, t in enumerate(type_names)}
 
     raw_protos = [
-        ("L", "Landroid/webkit/WebSettings;", []),
-        ("V", "V", []),
-        ("VL", "V", ["Landroid/content/Context;"]),
-        ("VL", "V", ["Landroid/os/Bundle;"]),
-        ("VL", "V", ["Landroid/view/View;"]),
-        ("VL", "V", ["Ljava/lang/String;"]),
-        ("VZ", "V", ["Z"]),
+        (_shorty_char(ret_t) + "".join(_shorty_char(pt) for pt in params), ret_t, list(params))
+        for ret_t, params in proto_set
     ]
     raw_protos.sort(key=lambda p: (t_idx[p[1]], [t_idx[x] for x in p[2]]))
     p_idx = {(p[1], tuple(p[2])): i for i, p in enumerate(raw_protos)}
 
-    raw_methods = [
-        ("Landroid/app/Activity;", "<init>", ("V", ())),
-        ("Landroid/app/Activity;", "onCreate", ("V", ("Landroid/os/Bundle;",))),
-        ("Landroid/app/Activity;", "setContentView", ("V", ("Landroid/view/View;",))),
-        ("Landroid/webkit/WebSettings;", "setDomStorageEnabled", ("V", ("Z",))),
-        ("Landroid/webkit/WebSettings;", "setJavaScriptEnabled", ("V", ("Z",))),
-        ("Landroid/webkit/WebView;", "<init>", ("V", ("Landroid/content/Context;",))),
-        ("Landroid/webkit/WebView;", "getSettings", ("Landroid/webkit/WebSettings;", ())),
-        ("Landroid/webkit/WebView;", "loadUrl", ("V", ("Ljava/lang/String;",))),
-        ("Lua/stealthmesh/tactical/MainActivity;", "<init>", ("V", ())),
-        ("Lua/stealthmesh/tactical/MainActivity;", "onCreate", ("V", ("Landroid/os/Bundle;",))),
-    ]
+    raw_fields.sort(key=lambda f: (t_idx[f[0]], s_idx[f[2]], t_idx[f[1]]))
+    f_idx = {(f[0], f[2]): i for i, f in enumerate(raw_fields)}
+
     raw_methods.sort(key=lambda m: (t_idx[m[0]], s_idx[m[1]], p_idx[m[2]]))
     m_idx = {(m[0], m[1], m[2]): i for i, m in enumerate(raw_methods)}
 
-    # Assemble Dalvik bytecode for <init>()V
-    # 70 10 <m_activity_init:16> 00 00 | 0e 00
-    m_act_init = m_idx[("Landroid/app/Activity;", "<init>", ("V", ()))]
-    insns_init = struct.pack("<HHH", 0x1070, m_act_init, 0x0000) + struct.pack("<H", 0x000E)
-    code_init = (
-        struct.pack("<HHHHII", 1, 1, 1, 0, 0, len(insns_init) // 2) + insns_init
-    )
-    while len(code_init) % 4 != 0:
-        code_init += b"\x00"
+    OP_VIRTUAL = 0x6E
+    OP_SUPER = 0x6F
+    OP_DIRECT = 0x70
+    OP_STATIC = 0x71
+    OP_INTERFACE = 0x72
+    OP_VIRTUAL_RANGE = 0x74
 
-    # Assemble Dalvik bytecode for onCreate(Landroid/os/Bundle;)V
-    # Registers: v0=WebView, v1=WebSettings, v2=temp, v3=this(p0), v4=bundle(p1)
-    m_super_oncreate = m_idx[("Landroid/app/Activity;", "onCreate", ("V", ("Landroid/os/Bundle;",)))]
-    m_wv_init = m_idx[("Landroid/webkit/WebView;", "<init>", ("V", ("Landroid/content/Context;",)))]
-    m_wv_settings = m_idx[("Landroid/webkit/WebView;", "getSettings", ("Landroid/webkit/WebSettings;", ()))]
-    m_set_js = m_idx[("Landroid/webkit/WebSettings;", "setJavaScriptEnabled", ("V", ("Z",)))]
-    m_set_dom = m_idx[("Landroid/webkit/WebSettings;", "setDomStorageEnabled", ("V", ("Z",)))]
-    m_set_cv = m_idx[("Landroid/app/Activity;", "setContentView", ("V", ("Landroid/view/View;",)))]
-    m_load_url = m_idx[("Landroid/webkit/WebView;", "loadUrl", ("V", ("Ljava/lang/String;",)))]
-    t_webview = t_idx["Landroid/webkit/WebView;"]
-    s_asset_url = s_idx["file:///android_asset/index.html"]
+    # 0. CamChromeClient.<init>()V and onPermissionRequest(PermissionRequest)V
+    b_cam_init = _DalvikMethodBuilder(1, 1)
+    b_cam_init.invoke_35c(OP_DIRECT, m_idx[("Landroid/webkit/WebChromeClient;", "<init>", ("V", ()))], [0])
+    b_cam_init.return_void()
+    code_cam_init = b_cam_init.assemble_code_item()
 
-    insns_oncreate = b"".join(
-        [
-            # invoke-super {v3, v4}, Activity.onCreate(Bundle)
-            struct.pack("<HHH", 0x206F, m_super_oncreate, 0x0043),
-            # new-instance v0, WebView
-            struct.pack("<HH", 0x0022, t_webview),
-            # invoke-direct {v0, v3}, WebView.<init>(Context)
-            struct.pack("<HHH", 0x2070, m_wv_init, 0x0030),
-            # invoke-virtual {v0}, WebView.getSettings()
-            struct.pack("<HHH", 0x106E, m_wv_settings, 0x0000),
-            # move-result-object v1
-            struct.pack("<H", 0x010C),
-            # const/4 v2, 1
-            struct.pack("<H", 0x1212),
-            # invoke-virtual {v1, v2}, WebSettings.setJavaScriptEnabled(true)
-            struct.pack("<HHH", 0x206E, m_set_js, 0x0021),
-            # invoke-virtual {v1, v2}, WebSettings.setDomStorageEnabled(true)
-            struct.pack("<HHH", 0x206E, m_set_dom, 0x0021),
-            # invoke-virtual {v3, v0}, Activity.setContentView(v0)
-            struct.pack("<HHH", 0x206E, m_set_cv, 0x0003),
-            # const-string v2, "file:///android_asset/index.html"
-            struct.pack("<HH", 0x021A, s_asset_url),
-            # invoke-virtual {v0, v2}, WebView.loadUrl(v2)
-            struct.pack("<HHH", 0x206E, m_load_url, 0x0020),
-            # return-void
-            struct.pack("<H", 0x000E),
-        ]
-    )
-    code_oncreate = (
-        struct.pack("<HHHHII", 5, 2, 2, 0, 0, len(insns_oncreate) // 2) + insns_oncreate
-    )
-    while len(code_oncreate) % 4 != 0:
-        code_oncreate += b"\x00"
+    b_cam_perm = _DalvikMethodBuilder(3, 2)
+    b_cam_perm.if_eqz(2, "cam_done")
+    b_cam_perm.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/PermissionRequest;", "getResources", ("[Ljava/lang/String;", ()))], [2])
+    b_cam_perm.move_result_obj(0)
+    b_cam_perm.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/PermissionRequest;", "grant", ("V", ("[Ljava/lang/String;",)))], [2, 0])
+    b_cam_perm.label("cam_done")
+    b_cam_perm.return_void()
+    code_cam_perm = b_cam_perm.assemble_code_item()
 
-    # Layout calculation
+    # 1. MainActivity.<init>()V
+    b_init = _DalvikMethodBuilder(1, 1)
+    b_init.invoke_35c(OP_DIRECT, m_idx[("Landroid/app/Activity;", "<init>", ("V", ()))], [0])
+    b_init.return_void()
+    code_init = b_init.assemble_code_item()
+
+    # 2. MainActivity.onCreate(Landroid/os/Bundle;)V  (p0=v4 this, p1=v5 bundle)
+    b_oncreate = _DalvikMethodBuilder(6, 2)
+    b_oncreate.invoke_35c(OP_SUPER, m_idx[("Landroid/app/Activity;", "onCreate", ("V", ("Landroid/os/Bundle;",)))], [4, 5])
+    b_oncreate.const16(2, 1024)
+    b_oncreate.new_array(3, 2, t_idx["[B"])
+    b_oncreate.iput_obj(3, 4, f_idx[(MAIN_CLS, "rxBuf")])
+    b_oncreate.new_instance(0, t_idx["Landroid/webkit/WebView;"])
+    b_oncreate.invoke_35c(OP_DIRECT, m_idx[("Landroid/webkit/WebView;", "<init>", ("V", ("Landroid/content/Context;",)))], [0, 4])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebView;", "getSettings", ("Landroid/webkit/WebSettings;", ()))], [0])
+    b_oncreate.move_result_obj(1)
+    b_oncreate.const4(2, 1)
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebSettings;", "setJavaScriptEnabled", ("V", ("Z",)))], [1, 2])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebSettings;", "setDomStorageEnabled", ("V", ("Z",)))], [1, 2])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebSettings;", "setAllowFileAccess", ("V", ("Z",)))], [1, 2])
+    b_oncreate.const4(2, 0)
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebSettings;", "setMediaPlaybackRequiresUserGesture", ("V", ("Z",)))], [1, 2])
+    b_oncreate.new_instance(3, t_idx[CAM_CLS])
+    b_oncreate.invoke_35c(OP_DIRECT, m_idx[(CAM_CLS, "<init>", ("V", ()))], [3])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebView;", "setWebChromeClient", ("V", ("Landroid/webkit/WebChromeClient;",)))], [0, 3])
+    b_oncreate.const_string(3, s_idx["AndroidUsbBridge"])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebView;", "addJavascriptInterface", ("V", ("Ljava/lang/Object;", "Ljava/lang/String;")))], [0, 4, 3])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "setContentView", ("V", ("Landroid/view/View;",)))], [4, 0])
+    b_oncreate.const_string(3, s_idx["file:///android_asset/index.html"])
+    b_oncreate.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/webkit/WebView;", "loadUrl", ("V", ("Ljava/lang/String;",)))], [0, 3])
+    b_oncreate.return_void()
+    code_oncreate = b_oncreate.assemble_code_item()
+
+    # 2b. MainActivity.requestCameraPermission()Z  (p0=v4 this)
+    b_reqcam = _DalvikMethodBuilder(5, 1)
+    b_reqcam.const_string(0, s_idx["android.permission.CAMERA"])
+    b_reqcam.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "checkSelfPermission", ("I", ("Ljava/lang/String;",)))], [4, 0])
+    b_reqcam.move_result(1)
+    b_reqcam.if_nez(1, "need_cam_perm")
+    b_reqcam.const4(1, 1)
+    b_reqcam.return_val(1)
+    b_reqcam.label("need_cam_perm")
+    b_reqcam.const4(1, 1)
+    b_reqcam.new_array(2, 1, t_idx["[Ljava/lang/String;"])
+    b_reqcam.const4(3, 0)
+    b_reqcam.aput_obj(0, 2, 3)
+    b_reqcam.const16(3, 101)
+    b_reqcam.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "requestPermissions", ("V", ("[Ljava/lang/String;", "I")))], [4, 2, 3])
+    b_reqcam.const4(1, 0)
+    b_reqcam.return_val(1)
+    code_reqcam = b_reqcam.assemble_code_item()
+
+    # 2c. MainActivity.captureQrPhoto()Z  (p0=v3 this)
+    b_cap = _DalvikMethodBuilder(4, 1)
+    b_cap.const_string(0, s_idx["android.permission.CAMERA"])
+    b_cap.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "checkSelfPermission", ("I", ("Ljava/lang/String;",)))], [3, 0])
+    b_cap.move_result(1)
+    b_cap.if_nez(1, "cap_denied")
+    b_cap.const4(0, 0)
+    b_cap.iput_obj(0, 3, f_idx[(MAIN_CLS, "lastQrB64")])
+    b_cap.new_instance(0, t_idx["Landroid/content/Intent;"])
+    b_cap.const_string(1, s_idx["android.media.action.IMAGE_CAPTURE"])
+    b_cap.invoke_35c(OP_DIRECT, m_idx[("Landroid/content/Intent;", "<init>", ("V", ("Ljava/lang/String;",)))], [0, 1])
+    b_cap.const16(2, 202)
+    b_cap.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "startActivityForResult", ("V", ("Landroid/content/Intent;", "I")))], [3, 0, 2])
+    b_cap.const4(1, 1)
+    b_cap.return_val(1)
+    b_cap.label("cap_denied")
+    b_cap.const4(1, 0)
+    b_cap.return_val(1)
+    code_cap = b_cap.assemble_code_item()
+
+    # 2d. MainActivity.pollQrPhoto()Ljava/lang/String;  (p0=v2 this)
+    b_pqr = _DalvikMethodBuilder(3, 1)
+    b_pqr.iget_obj(0, 2, f_idx[(MAIN_CLS, "lastQrB64")])
+    b_pqr.if_eqz(0, "pqr_empty")
+    b_pqr.const4(1, 0)
+    b_pqr.iput_obj(1, 2, f_idx[(MAIN_CLS, "lastQrB64")])
+    b_pqr.return_obj(0)
+    b_pqr.label("pqr_empty")
+    b_pqr.const_string(0, s_idx[""])
+    b_pqr.return_obj(0)
+    code_pqr = b_pqr.assemble_code_item()
+
+    # 2e. MainActivity.onActivityResult(IILandroid/content/Intent;)V  (p0=v6 this, p1=v7 req, p2=v8 res, p3=v9 data)
+    b_actres = _DalvikMethodBuilder(10, 4)
+    b_actres.invoke_35c(OP_SUPER, m_idx[("Landroid/app/Activity;", "onActivityResult", ("V", ("I", "I", "Landroid/content/Intent;")))], [6, 7, 8, 9])
+    b_actres.const16(0, 202)
+    b_actres.if_ne(7, 0, "act_done")
+    b_actres.const4(0, -1)
+    b_actres.if_ne(8, 0, "act_done")
+    b_actres.if_eqz(9, "act_done")
+    b_actres.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/content/Intent;", "getExtras", ("Landroid/os/Bundle;", ()))], [9])
+    b_actres.move_result_obj(0)
+    b_actres.if_eqz(0, "act_done")
+    b_actres.const_string(1, s_idx["data"])
+    b_actres.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/os/Bundle;", "get", ("Ljava/lang/Object;", ("Ljava/lang/String;",)))], [0, 1])
+    b_actres.move_result_obj(2)
+    b_actres.if_eqz(2, "act_done")
+    b_actres.check_cast(2, t_idx["Landroid/graphics/Bitmap;"])
+    b_actres.new_instance(3, t_idx["Ljava/io/ByteArrayOutputStream;"])
+    b_actres.invoke_35c(OP_DIRECT, m_idx[("Ljava/io/ByteArrayOutputStream;", "<init>", ("V", ()))], [3])
+    b_actres.sget_obj(4, f_idx[("Landroid/graphics/Bitmap$CompressFormat;", "JPEG")])
+    b_actres.const16(5, 92)
+    b_actres.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/graphics/Bitmap;", "compress", ("Z", ("Landroid/graphics/Bitmap$CompressFormat;", "I", "Ljava/io/OutputStream;")))], [2, 4, 5, 3])
+    b_actres.invoke_35c(OP_VIRTUAL, m_idx[("Ljava/io/ByteArrayOutputStream;", "toByteArray", ("[B", ()))], [3])
+    b_actres.move_result_obj(0)
+    b_actres.const4(1, 2)  # Base64.NO_WRAP
+    b_actres.invoke_35c(OP_STATIC, m_idx[("Landroid/util/Base64;", "encodeToString", ("Ljava/lang/String;", ("[B", "I")))], [0, 1])
+    b_actres.move_result_obj(0)
+    b_actres.iput_obj(0, 6, f_idx[(MAIN_CLS, "lastQrB64")])
+    b_actres.label("act_done")
+    b_actres.return_void()
+    code_actres = b_actres.assemble_code_item()
+
+    # 3. isConnected()Z  (p0=v2 this)
+    b_isconn = _DalvikMethodBuilder(3, 1)
+    b_isconn.iget_obj(0, 2, f_idx[(MAIN_CLS, "conn")])
+    b_isconn.if_eqz(0, "false_out")
+    b_isconn.iget_obj(1, 2, f_idx[(MAIN_CLS, "epOut")])
+    b_isconn.if_eqz(1, "false_out")
+    b_isconn.const4(0, 1)
+    b_isconn.return_val(0)
+    b_isconn.label("false_out")
+    b_isconn.const4(0, 0)
+    b_isconn.return_val(0)
+    code_isconn = b_isconn.assemble_code_item()
+
+    # 4. sendLine(Ljava/lang/String;)Z  (p0=v5 this, p1=v6 line)
+    b_send = _DalvikMethodBuilder(7, 2)
+    b_send.if_eqz(6, "send_fail")
+    b_send.iget_obj(0, 5, f_idx[(MAIN_CLS, "conn")])
+    b_send.if_eqz(0, "send_fail")
+    b_send.iget_obj(1, 5, f_idx[(MAIN_CLS, "epOut")])
+    b_send.if_eqz(1, "send_fail")
+    b_send.invoke_35c(OP_VIRTUAL, m_idx[("Ljava/lang/String;", "getBytes", ("[B", ()))], [6])
+    b_send.move_result_obj(2)
+    b_send.array_len(3, 2)
+    b_send.const16(4, 400)
+    b_send.invoke_range(
+        OP_VIRTUAL_RANGE,
+        m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "bulkTransfer", ("I", ("Landroid/hardware/usb/UsbEndpoint;", "[B", "I", "I")))],
+        0,
+        5,
+    )
+    b_send.move_result(3)
+    b_send.if_ltz(3, "send_fail")
+    b_send.const4(3, 1)
+    b_send.return_val(3)
+    b_send.label("send_fail")
+    b_send.const4(3, 0)
+    b_send.return_val(3)
+    code_send = b_send.assemble_code_item()
+
+    # 5. pollRead()Ljava/lang/String;  (p0=v6 this)
+    b_poll = _DalvikMethodBuilder(7, 1)
+    b_poll.iget_obj(0, 6, f_idx[(MAIN_CLS, "conn")])
+    b_poll.if_eqz(0, "poll_empty")
+    b_poll.iget_obj(1, 6, f_idx[(MAIN_CLS, "epIn")])
+    b_poll.if_eqz(1, "poll_empty")
+    b_poll.iget_obj(2, 6, f_idx[(MAIN_CLS, "rxBuf")])
+    b_poll.if_eqz(2, "poll_empty")
+    b_poll.array_len(3, 2)
+    b_poll.const16(4, 15)
+    b_poll.invoke_range(
+        OP_VIRTUAL_RANGE,
+        m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "bulkTransfer", ("I", ("Landroid/hardware/usb/UsbEndpoint;", "[B", "I", "I")))],
+        0,
+        5,
+    )
+    b_poll.move_result(4)
+    b_poll.if_lez(4, "poll_empty")
+    b_poll.new_instance(5, t_idx["Ljava/lang/String;"])
+    b_poll.const4(3, 0)
+    b_poll.invoke_35c(OP_DIRECT, m_idx[("Ljava/lang/String;", "<init>", ("V", ("[B", "I", "I")))], [5, 2, 3, 4])
+    b_poll.return_obj(5)
+    b_poll.label("poll_empty")
+    b_poll.const_string(5, s_idx[""])
+    b_poll.return_obj(5)
+    code_poll = b_poll.assemble_code_item()
+
+    # 6. storeSecret(Ljava/lang/String;)Z  (p0=v4 this, p1=v5 sec)
+    b_store = _DalvikMethodBuilder(6, 2)
+    b_store.if_eqz(5, "store_fail")
+    b_store.const_string(0, s_idx["smsh_vault"])
+    b_store.const4(1, 0)
+    b_store.invoke_35c(
+        OP_VIRTUAL,
+        m_idx[("Landroid/app/Activity;", "getSharedPreferences", ("Landroid/content/SharedPreferences;", ("Ljava/lang/String;", "I")))],
+        [4, 0, 1],
+    )
+    b_store.move_result_obj(2)
+    b_store.invoke_35c(OP_INTERFACE, m_idx[("Landroid/content/SharedPreferences;", "edit", ("Landroid/content/SharedPreferences$Editor;", ()))], [2])
+    b_store.move_result_obj(3)
+    b_store.const_string(0, s_idx["sec"])
+    b_store.invoke_35c(
+        OP_INTERFACE,
+        m_idx[("Landroid/content/SharedPreferences$Editor;", "putString", ("Landroid/content/SharedPreferences$Editor;", ("Ljava/lang/String;", "Ljava/lang/String;")))],
+        [3, 0, 5],
+    )
+    b_store.invoke_35c(OP_INTERFACE, m_idx[("Landroid/content/SharedPreferences$Editor;", "commit", ("Z", ()))], [3])
+    b_store.move_result(1)
+    b_store.return_val(1)
+    b_store.label("store_fail")
+    b_store.const4(1, 0)
+    b_store.return_val(1)
+    code_store = b_store.assemble_code_item()
+
+    # 7. loadSecret()Ljava/lang/String;  (p0=v4 this)
+    b_load = _DalvikMethodBuilder(5, 1)
+    b_load.const_string(0, s_idx["smsh_vault"])
+    b_load.const4(1, 0)
+    b_load.invoke_35c(
+        OP_VIRTUAL,
+        m_idx[("Landroid/app/Activity;", "getSharedPreferences", ("Landroid/content/SharedPreferences;", ("Ljava/lang/String;", "I")))],
+        [4, 0, 1],
+    )
+    b_load.move_result_obj(2)
+    b_load.const_string(0, s_idx["sec"])
+    b_load.const_string(3, s_idx[""])
+    b_load.invoke_35c(
+        OP_INTERFACE,
+        m_idx[("Landroid/content/SharedPreferences;", "getString", ("Ljava/lang/String;", ("Ljava/lang/String;", "Ljava/lang/String;")))],
+        [2, 0, 3],
+    )
+    b_load.move_result_obj(3)
+    b_load.return_obj(3)
+    code_load = b_load.assemble_code_item()
+
+    # 8. wipeSecrets()Z  (p0=v4 this)
+    b_wipe = _DalvikMethodBuilder(5, 1)
+    b_wipe.const_string(0, s_idx["smsh_vault"])
+    b_wipe.const4(1, 0)
+    b_wipe.invoke_35c(
+        OP_VIRTUAL,
+        m_idx[("Landroid/app/Activity;", "getSharedPreferences", ("Landroid/content/SharedPreferences;", ("Ljava/lang/String;", "I")))],
+        [4, 0, 1],
+    )
+    b_wipe.move_result_obj(2)
+    b_wipe.invoke_35c(OP_INTERFACE, m_idx[("Landroid/content/SharedPreferences;", "edit", ("Landroid/content/SharedPreferences$Editor;", ()))], [2])
+    b_wipe.move_result_obj(3)
+    b_wipe.invoke_35c(OP_INTERFACE, m_idx[("Landroid/content/SharedPreferences$Editor;", "clear", ("Landroid/content/SharedPreferences$Editor;", ()))], [3])
+    b_wipe.invoke_35c(OP_INTERFACE, m_idx[("Landroid/content/SharedPreferences$Editor;", "commit", ("Z", ()))], [3])
+    b_wipe.const_string(0, s_idx["WIPE\n"])
+    b_wipe.invoke_35c(OP_VIRTUAL, m_idx[(MAIN_CLS, "sendLine", ("Z", ("Ljava/lang/String;",)))], [4, 0])
+    b_wipe.const4(1, 1)
+    b_wipe.return_val(1)
+    code_wipe = b_wipe.assemble_code_item()
+
+    # 9. connectUsb()I  (p0=v15 this)
+    b_conn = _DalvikMethodBuilder(16, 1)
+    b_conn.const_string(1, s_idx["usb"])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "getSystemService", ("Ljava/lang/Object;", ("Ljava/lang/String;",)))], [15, 1])
+    b_conn.move_result_obj(2)
+    b_conn.if_eqz(2, "ret_neg1")
+    b_conn.check_cast(2, t_idx["Landroid/hardware/usb/UsbManager;"])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbManager;", "getDeviceList", ("Ljava/util/HashMap;", ()))], [2])
+    b_conn.move_result_obj(3)
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Ljava/util/HashMap;", "values", ("Ljava/util/Collection;", ()))], [3])
+    b_conn.move_result_obj(3)
+    b_conn.invoke_35c(OP_INTERFACE, m_idx[("Ljava/util/Collection;", "iterator", ("Ljava/util/Iterator;", ()))], [3])
+    b_conn.move_result_obj(3)
+    b_conn.invoke_35c(OP_INTERFACE, m_idx[("Ljava/util/Iterator;", "hasNext", ("Z", ()))], [3])
+    b_conn.move_result(4)
+    b_conn.if_eqz(4, "ret_zero")
+    b_conn.invoke_35c(OP_INTERFACE, m_idx[("Ljava/util/Iterator;", "next", ("Ljava/lang/Object;", ()))], [3])
+    b_conn.move_result_obj(14)
+    b_conn.check_cast(14, t_idx["Landroid/hardware/usb/UsbDevice;"])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbManager;", "hasPermission", ("Z", ("Landroid/hardware/usb/UsbDevice;",)))], [2, 14])
+    b_conn.move_result(4)
+    b_conn.if_nez(4, "has_perm")
+
+    # Request Android USB permission dialog (explicit package Intent + FLAG_MUTABLE 0x02000000)
+    b_conn.new_instance(5, t_idx["Landroid/content/Intent;"])
+    b_conn.const_string(1, s_idx["ua.stealthmesh.USB_PERMISSION"])
+    b_conn.invoke_35c(OP_DIRECT, m_idx[("Landroid/content/Intent;", "<init>", ("V", ("Ljava/lang/String;",)))], [5, 1])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/app/Activity;", "getPackageName", ("Ljava/lang/String;", ()))], [15])
+    b_conn.move_result_obj(1)
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/content/Intent;", "setPackage", ("Landroid/content/Intent;", ("Ljava/lang/String;",)))], [5, 1])
+    b_conn.const4(4, 0)
+    b_conn.const32(6, 0x02000000)
+    b_conn.invoke_35c(
+        OP_STATIC,
+        m_idx[("Landroid/app/PendingIntent;", "getBroadcast", ("Landroid/app/PendingIntent;", ("Landroid/content/Context;", "I", "Landroid/content/Intent;", "I")))],
+        [15, 4, 5, 6],
+    )
+    b_conn.move_result_obj(5)
+    b_conn.invoke_35c(
+        OP_VIRTUAL,
+        m_idx[("Landroid/hardware/usb/UsbManager;", "requestPermission", ("V", ("Landroid/hardware/usb/UsbDevice;", "Landroid/app/PendingIntent;")))],
+        [2, 14, 5],
+    )
+    b_conn.const4(4, 2)
+    b_conn.return_val(4)
+
+    b_conn.label("has_perm")
+    b_conn.invoke_35c(
+        OP_VIRTUAL,
+        m_idx[("Landroid/hardware/usb/UsbManager;", "openDevice", ("Landroid/hardware/usb/UsbDeviceConnection;", ("Landroid/hardware/usb/UsbDevice;",)))],
+        [2, 14],
+    )
+    b_conn.move_result_obj(0)
+    b_conn.if_eqz(0, "ret_neg1")
+
+    # Initialize loop registers cleanly with invariant types
+    b_conn.const4(1, 0)
+    b_conn.const4(2, 0)
+    b_conn.const4(3, 0)
+    b_conn.const4(4, 0)
+    b_conn.const4(10, 0)  # foundOut = null
+    b_conn.const4(11, 0)  # foundIn = null
+    b_conn.const4(12, 0)  # ep = null
+    b_conn.const4(13, 0)  # intf = null
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbDevice;", "getInterfaceCount", ("I", ()))], [14])
+    b_conn.move_result(9)
+    b_conn.const4(8, 0)
+
+    b_conn.label("outer_loop")
+    b_conn.if_ge(8, 9, "loops_done")
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbDevice;", "getInterface", ("Landroid/hardware/usb/UsbInterface;", ("I",)))], [14, 8])
+    b_conn.move_result_obj(13)
+    # Claim EVERY interface (including Interface 0 CDC Control) so SET_CONTROL_LINE_STATE (DTR/RTS) succeeds on Android 12-15
+    b_conn.const4(4, 1)
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "claimInterface", ("Z", ("Landroid/hardware/usb/UsbInterface;", "Z")))], [0, 13, 4])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbInterface;", "getEndpointCount", ("I", ()))], [13])
+    b_conn.move_result(1)
+    b_conn.const4(2, 0)
+
+    b_conn.label("inner_loop")
+    b_conn.if_ge(2, 1, "next_intf")
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbInterface;", "getEndpoint", ("Landroid/hardware/usb/UsbEndpoint;", ("I",)))], [13, 2])
+    b_conn.move_result_obj(12)
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbEndpoint;", "getType", ("I", ()))], [12])
+    b_conn.move_result(3)
+    b_conn.const4(4, 2)  # USB_ENDPOINT_XFER_BULK
+    b_conn.if_ne(3, 4, "next_ep")
+    b_conn.const4(4, 1)
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "claimInterface", ("Z", ("Landroid/hardware/usb/UsbInterface;", "Z")))], [0, 13, 4])
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbEndpoint;", "getDirection", ("I", ()))], [12])
+    b_conn.move_result(3)
+    b_conn.const16(4, 128)  # USB_DIR_IN = 0x80
+    b_conn.if_ne(3, 4, "is_out_ep")
+    b_conn.if_nez(11, "next_ep")
+    b_conn.move_obj(11, 12)
+    b_conn.goto16("next_ep")
+
+    b_conn.label("is_out_ep")
+    b_conn.if_nez(10, "next_ep")
+    b_conn.move_obj(10, 12)
+
+    b_conn.label("next_ep")
+    b_conn.add_int_lit8(2, 2, 1)
+    b_conn.goto16("inner_loop")
+
+    b_conn.label("next_intf")
+    b_conn.add_int_lit8(8, 8, 1)
+    b_conn.goto16("outer_loop")
+
+    b_conn.label("loops_done")
+    b_conn.if_eqz(10, "close_and_fail")
+
+    m_ctrl = m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "controlTransfer", ("I", ("I", "I", "I", "I", "[B", "I", "I")))]
+    # CDC ACM SET_CONTROL_LINE_STATE (DTR | RTS = 0x03)
+    b_conn.const16(1, 0x21)
+    b_conn.const16(2, 0x22)
+    b_conn.const4(3, 3)
+    b_conn.const4(4, 0)
+    b_conn.const4(5, 0)
+    b_conn.const4(6, 0)
+    b_conn.const16(7, 200)
+    b_conn.invoke_range(OP_VIRTUAL_RANGE, m_ctrl, 0, 8)
+    # CP210x IFC_ENABLE fallback (harmlessly ignored by native ESP32-C3 USB CDC)
+    b_conn.const16(1, 0x41)
+    b_conn.const4(2, 0)
+    b_conn.const4(3, 1)
+    b_conn.const16(7, 100)
+    b_conn.invoke_range(OP_VIRTUAL_RANGE, m_ctrl, 0, 8)
+
+    b_conn.iput_obj(0, 15, f_idx[(MAIN_CLS, "conn")])
+    b_conn.iput_obj(11, 15, f_idx[(MAIN_CLS, "epIn")])
+    b_conn.iput_obj(10, 15, f_idx[(MAIN_CLS, "epOut")])
+    b_conn.const4(1, 1)
+    b_conn.return_val(1)
+
+    b_conn.label("close_and_fail")
+    b_conn.invoke_35c(OP_VIRTUAL, m_idx[("Landroid/hardware/usb/UsbDeviceConnection;", "close", ("V", ()))], [0])
+    b_conn.const4(1, -2)
+    b_conn.return_val(1)
+
+    b_conn.label("ret_zero")
+    b_conn.const4(4, 0)
+    b_conn.return_val(4)
+
+    b_conn.label("ret_neg1")
+    b_conn.const4(4, -1)
+    b_conn.return_val(4)
+    code_conn = b_conn.assemble_code_item()
+
+    virtual_method_codes = [
+        (m_idx[(MAIN_CLS, "captureQrPhoto", ("Z", ()))], code_cap, True),
+        (m_idx[(MAIN_CLS, "connectUsb", ("I", ()))], code_conn, True),
+        (m_idx[(MAIN_CLS, "isConnected", ("Z", ()))], code_isconn, True),
+        (m_idx[(MAIN_CLS, "loadSecret", ("Ljava/lang/String;", ()))], code_load, True),
+        (m_idx[(MAIN_CLS, "onActivityResult", ("V", ("I", "I", "Landroid/content/Intent;")))], code_actres, False),
+        (m_idx[(MAIN_CLS, "onCreate", ("V", ("Landroid/os/Bundle;",)))], code_oncreate, False),
+        (m_idx[(MAIN_CLS, "pollQrPhoto", ("Ljava/lang/String;", ()))], code_pqr, True),
+        (m_idx[(MAIN_CLS, "pollRead", ("Ljava/lang/String;", ()))], code_poll, True),
+        (m_idx[(MAIN_CLS, "requestCameraPermission", ("Z", ()))], code_reqcam, True),
+        (m_idx[(MAIN_CLS, "sendLine", ("Z", ("Ljava/lang/String;",)))], code_send, True),
+        (m_idx[(MAIN_CLS, "storeSecret", ("Z", ("Ljava/lang/String;",)))], code_store, True),
+        (m_idx[(MAIN_CLS, "wipeSecrets", ("Z", ()))], code_wipe, True),
+    ]
+    virtual_method_codes.sort(key=lambda x: x[0])
+
+    # Layout calculation (2 classes: CamChromeClient + MainActivity)
     header_size = 0x70
     string_ids_off = header_size
     string_ids_size = len(strings) * 4
@@ -501,109 +1090,178 @@ def _build_classes_dex_with_shorty_l() -> bytes:
     type_ids_size = len(type_names) * 4
     proto_ids_off = type_ids_off + type_ids_size
     proto_ids_size = len(raw_protos) * 12
-    method_ids_off = proto_ids_off + proto_ids_size
+    field_ids_off = proto_ids_off + proto_ids_size
+    field_ids_size = len(raw_fields) * 8
+    method_ids_off = field_ids_off + field_ids_size
     method_ids_size = len(raw_methods) * 8
     class_defs_off = method_ids_off + method_ids_size
-    class_defs_size = 32
+    class_defs_size = 64  # 2 class_def_items
 
     data_off = class_defs_off + class_defs_size
-    cur = data_off
+    data_blob = bytearray()
 
-    # 1. type_list items for protos with parameters
+    def _align4() -> None:
+        while (data_off + len(data_blob)) % 4 != 0:
+            data_blob.append(0)
+
+    # 1. type_list items
+    type_lists_off = data_off + len(data_blob)
     proto_param_offs: list[int] = []
-    type_lists_blob = bytearray()
     for _, _, params in raw_protos:
         if not params:
             proto_param_offs.append(0)
         else:
-            while (cur + len(type_lists_blob)) % 4 != 0:
-                type_lists_blob.append(0)
-            proto_param_offs.append(cur + len(type_lists_blob))
-            type_lists_blob += struct.pack("<I", len(params))
+            _align4()
+            proto_param_offs.append(data_off + len(data_blob))
+            data_blob += struct.pack("<I", len(params))
             for pt in params:
-                type_lists_blob += struct.pack("<H", t_idx[pt])
-            while len(type_lists_blob) % 4 != 0:
-                type_lists_blob.append(0)
-    cur += len(type_lists_blob)
+                data_blob += struct.pack("<H", t_idx[pt])
+    _align4()
 
-    # 2. code_item for <init> and onCreate (4-byte aligned)
-    code_init_off = cur
-    cur += len(code_init)
-    code_oncreate_off = cur
-    cur += len(code_oncreate)
+    # 2. code_item entries (CamChromeClient: 2, MainActivity: 1 direct + 9 virtual = 12 code items)
+    code_section_off = data_off + len(data_blob)
+    code_cam_init_off = data_off + len(data_blob)
+    data_blob += code_cam_init
+    _align4()
+    code_cam_perm_off = data_off + len(data_blob)
+    data_blob += code_cam_perm
+    _align4()
+    code_init_off = data_off + len(data_blob)
+    data_blob += code_init
+    virtual_code_offs: list[tuple[int, int, bool]] = []
+    for mid, cbytes, is_js in virtual_method_codes:
+        _align4()
+        coff = data_off + len(data_blob)
+        data_blob += cbytes
+        virtual_code_offs.append((mid, coff, is_js))
 
     # 3. string_data_item entries
+    string_data_section_off = data_off + len(data_blob)
     string_data_offs: list[int] = []
-    string_data_blob = bytearray()
     for s in strings:
-        string_data_offs.append(cur + len(string_data_blob))
+        string_data_offs.append(data_off + len(data_blob))
         raw_utf8 = s.encode("utf-8")
-        string_data_blob += _uleb128(len(s)) + raw_utf8 + b"\x00"
-    while (cur + len(string_data_blob)) % 4 != 0:
-        string_data_blob.append(0)
-    cur += len(string_data_blob)
+        data_blob += _uleb128(len(s)) + raw_utf8 + b"\x00"
 
-    # 4. class_data_item for MainActivity
-    m_main_init = m_idx[("Lua/stealthmesh/tactical/MainActivity;", "<init>", ("V", ()))]
-    m_main_oncreate = m_idx[("Lua/stealthmesh/tactical/MainActivity;", "onCreate", ("V", ("Landroid/os/Bundle;",)))]
-    class_data_off = cur
-    class_data_blob = bytearray(
-        _uleb128(0)  # static_fields_size
-        + _uleb128(0)  # instance_fields_size
-        + _uleb128(1)  # direct_methods_size (<init>)
-        + _uleb128(1)  # virtual_methods_size (onCreate)
-        # direct method: <init>, PUBLIC | CONSTRUCTOR (0x10001)
-        + _uleb128(m_main_init)
-        + _uleb128(0x10001)
-        + _uleb128(code_init_off)
-        # virtual method: onCreate, PUBLIC (0x0001)
-        + _uleb128(m_main_oncreate)
-        + _uleb128(0x0001)
-        + _uleb128(code_oncreate_off)
-    )
-    while (cur + len(class_data_blob)) % 4 != 0:
-        class_data_blob.append(0)
-    cur += len(class_data_blob)
+    # 4. annotation_item (0x2004): VISIBILITY_RUNTIME (0x01) @Landroid/webkit/JavascriptInterface;
+    ann_item_off = data_off + len(data_blob)
+    data_blob += b"\x01" + _uleb128(t_idx[JS_ANN_TYPE]) + _uleb128(0)
 
-    # 5. map_list (4-byte aligned)
-    map_off = cur
+    # 5. annotation_set_item (0x1003, 4-byte aligned)
+    _align4()
+    ann_set_off = data_off + len(data_blob)
+    data_blob += struct.pack("<II", 1, ann_item_off)
+
+    # 6. annotations_directory_item (0x2006, 4-byte aligned)
+    _align4()
+    ann_dir_off = data_off + len(data_blob)
+    js_method_ids = [mid for mid, _, is_js in virtual_code_offs if is_js]
+    data_blob += struct.pack("<IIII", 0, 0, len(js_method_ids), 0)
+    for mid in js_method_ids:
+        data_blob += struct.pack("<II", mid, ann_set_off)
+
+    # 7. class_data_item (0x2000) for CamChromeClient and MainActivity
+    class_data_section_off = data_off + len(data_blob)
+    cam_class_data_off = class_data_section_off
+    cd_cam = bytearray()
+    cd_cam += _uleb128(0)  # static_fields_size
+    cd_cam += _uleb128(0)  # instance_fields_size
+    cd_cam += _uleb128(1)  # direct_methods_size
+    cd_cam += _uleb128(1)  # virtual_methods_size
+    cd_cam += _uleb128(m_idx[(CAM_CLS, "<init>", ("V", ()))])
+    cd_cam += _uleb128(0x10001)  # ACC_PUBLIC | ACC_CONSTRUCTOR
+    cd_cam += _uleb128(code_cam_init_off)
+    cd_cam += _uleb128(m_idx[(CAM_CLS, "onPermissionRequest", ("V", ("Landroid/webkit/PermissionRequest;",)))])
+    cd_cam += _uleb128(0x0001)  # ACC_PUBLIC
+    cd_cam += _uleb128(code_cam_perm_off)
+    data_blob += cd_cam
+
+    class_data_off = data_off + len(data_blob)
+    own_field_ids = sorted(f_idx[(MAIN_CLS, f[2])] for f in raw_fields if f[0] == MAIN_CLS)
+    cd = bytearray()
+    cd += _uleb128(0)  # static_fields_size
+    cd += _uleb128(len(own_field_ids))  # instance_fields_size
+    cd += _uleb128(1)  # direct_methods_size
+    cd += _uleb128(len(virtual_code_offs))  # virtual_methods_size
+
+    prev_f = 0
+    for fid in own_field_ids:
+        cd += _uleb128(fid - prev_f)
+        cd += _uleb128(0x0001)  # ACC_PUBLIC
+        prev_f = fid
+
+    m_main_init = m_idx[(MAIN_CLS, "<init>", ("V", ()))]
+    cd += _uleb128(m_main_init)
+    cd += _uleb128(0x10001)  # ACC_PUBLIC | ACC_CONSTRUCTOR
+    cd += _uleb128(code_init_off)
+
+    prev_m = 0
+    for mid, coff, _ in virtual_code_offs:
+        cd += _uleb128(mid - prev_m)
+        cd += _uleb128(0x0001)  # ACC_PUBLIC
+        cd += _uleb128(coff)
+        prev_m = mid
+
+    data_blob += cd
+    _align4()
+
+    # 8. map_list (0x1000, strictly ascending offsets)
+    map_off = data_off + len(data_blob)
     map_items = [
-        (0x0000, 1, 0),  # HEADER_ITEM
-        (0x0001, len(strings), string_ids_off),  # STRING_ID_ITEM
-        (0x0002, len(type_names), type_ids_off),  # TYPE_ID_ITEM
-        (0x0003, len(raw_protos), proto_ids_off),  # PROTO_ID_ITEM
-        (0x0005, len(raw_methods), method_ids_off),  # METHOD_ID_ITEM
-        (0x0006, 1, class_defs_off),  # CLASS_DEF_ITEM
-        (0x1001, sum(1 for p in proto_param_offs if p > 0), data_off),  # TYPE_LIST
-        (0x2001, 2, code_init_off),  # CODE_ITEM
-        (0x2002, len(strings), string_data_offs[0]),  # STRING_DATA_ITEM
-        (0x2000, 1, class_data_off),  # CLASS_DATA_ITEM
-        (0x1000, 1, map_off),  # MAP_LIST
+        (0x0000, 1, 0),
+        (0x0001, len(strings), string_ids_off),
+        (0x0002, len(type_names), type_ids_off),
+        (0x0003, len(raw_protos), proto_ids_off),
+        (0x0004, len(raw_fields), field_ids_off),
+        (0x0005, len(raw_methods), method_ids_off),
+        (0x0006, 2, class_defs_off),
+        (0x1001, sum(1 for p in proto_param_offs if p > 0), type_lists_off),
+        (0x2001, 3 + len(virtual_code_offs), code_section_off),
+        (0x2002, len(strings), string_data_section_off),
+        (0x2004, 1, ann_item_off),
+        (0x1003, 1, ann_set_off),
+        (0x2006, 1, ann_dir_off),
+        (0x2000, 2, class_data_section_off),
+        (0x1000, 1, map_off),
     ]
     map_blob = struct.pack("<I", len(map_items)) + b"".join(
         struct.pack("<HHII", t_code, 0, count, off) for t_code, count, off in map_items
     )
-    file_size = cur + len(map_blob)
-    data_size = file_size - data_off
+    data_blob += map_blob
 
-    # Build tables
+    file_size = data_off + len(data_blob)
+    data_size = len(data_blob)
+
     string_ids_blob = b"".join(struct.pack("<I", off) for off in string_data_offs)
     type_ids_blob = b"".join(struct.pack("<I", s_idx[t]) for t in type_names)
     proto_ids_blob = b"".join(
         struct.pack("<III", s_idx[p[0]], t_idx[p[1]], proto_param_offs[i])
         for i, p in enumerate(raw_protos)
     )
+    field_ids_blob = b"".join(
+        struct.pack("<HHI", t_idx[f[0]], t_idx[f[1]], s_idx[f[2]]) for f in raw_fields
+    )
     method_ids_blob = b"".join(
         struct.pack("<HHI", t_idx[m[0]], p_idx[m[2]], s_idx[m[1]]) for m in raw_methods
     )
     class_defs_blob = struct.pack(
         "<IIIIIIII",
-        t_idx["Lua/stealthmesh/tactical/MainActivity;"],
+        t_idx[CAM_CLS],
+        0x0001,  # ACC_PUBLIC
+        t_idx["Landroid/webkit/WebChromeClient;"],
+        0,
+        s_idx["MainActivity.kt"],
+        0,
+        cam_class_data_off,
+        0,
+    ) + struct.pack(
+        "<IIIIIIII",
+        t_idx[MAIN_CLS],
         0x0001,  # ACC_PUBLIC
         t_idx["Landroid/app/Activity;"],
         0,  # interfaces_off
         s_idx["MainActivity.kt"],
-        0,  # annotations_off
+        ann_dir_off,  # annotations_off -> @JavascriptInterface methods!
         class_data_off,
         0,  # static_values_off
     )
@@ -612,23 +1270,18 @@ def _build_classes_dex_with_shorty_l() -> bytes:
         string_ids_blob
         + type_ids_blob
         + proto_ids_blob
+        + field_ids_blob
         + method_ids_blob
         + class_defs_blob
-        + bytes(type_lists_blob)
-        + code_init
-        + code_oncreate
-        + bytes(string_data_blob)
-        + bytes(class_data_blob)
-        + map_blob
+        + bytes(data_blob)
     )
 
-    # Temporary header with zero checksum/sha1
     header_prefix = b"dex\n035\x00" + b"\x00" * 24
     header_rest = struct.pack(
         "<IIIIIIIIIIIIIIIIIIII",
         file_size,
         header_size,
-        0x12345678,  # ENDIAN_CONSTANT
+        0x12345678,
         0,
         0,
         map_off,
@@ -638,16 +1291,17 @@ def _build_classes_dex_with_shorty_l() -> bytes:
         type_ids_off,
         len(raw_protos),
         proto_ids_off,
-        0,
-        0,
+        len(raw_fields),
+        field_ids_off,
         len(raw_methods),
         method_ids_off,
-        1,
+        2,
         class_defs_off,
         data_size,
         data_off,
     )
     dex_unsigned = bytearray(header_prefix + header_rest + body_after_header)
+    assert len(dex_unsigned) == file_size
     sha1_digest = hashlib.sha1(dex_unsigned[32:]).digest()
     dex_unsigned[12:32] = sha1_digest
     adler = zlib.adler32(dex_unsigned[12:]) & 0xFFFFFFFF

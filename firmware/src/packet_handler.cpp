@@ -2,6 +2,14 @@
 #include <string.h>
 #include <mbedtls/gcm.h>
 
+static void secureZeroMemory(void* ptr, size_t len) {
+    if (ptr == nullptr) return;
+    volatile uint8_t* p = reinterpret_cast<volatile uint8_t*>(ptr);
+    for (size_t i = 0; i < len; ++i) {
+        p[i] = 0;
+    }
+}
+
 bool PacketHandler::isValidSafeId(const char* id_str, size_t max_len) {
     if (id_str == nullptr || id_str[0] == '\0') {
         return false;
@@ -49,7 +57,7 @@ bool PacketHandler::sealFramePayload(MeshFrame& frame, const uint8_t key[32], co
         return false;
     }
     // 12-byte IV + ciphertext + 16-byte GCM tag must fit in SMSH_MAX_PAYLOAD (160)
-    if (frame.payload_len == 0 || frame.payload_len + 28 > SMSH_MAX_PAYLOAD) {
+    if (frame.payload_len == 0 || (size_t)frame.payload_len + 28U > SMSH_MAX_PAYLOAD) {
         return false;
     }
     uint8_t aad[128];
@@ -81,7 +89,11 @@ bool PacketHandler::sealFramePayload(MeshFrame& frame, const uint8_t key[32], co
         );
     }
     mbedtls_gcm_free(&gcm);
+    secureZeroMemory(plaintext, sizeof(plaintext));
+    secureZeroMemory(aad, sizeof(aad));
     if (rc != 0) {
+        secureZeroMemory(ciphertext, sizeof(ciphertext));
+        secureZeroMemory(tag, sizeof(tag));
         return false;
     }
 
@@ -89,11 +101,13 @@ bool PacketHandler::sealFramePayload(MeshFrame& frame, const uint8_t key[32], co
     memcpy(frame.payload + 12, ciphertext, plain_len);
     memcpy(frame.payload + 12 + plain_len, tag, 16);
     frame.payload_len = plain_len + 28;
+    secureZeroMemory(ciphertext, sizeof(ciphertext));
+    secureZeroMemory(tag, sizeof(tag));
     return true;
 }
 
 bool PacketHandler::openFramePayload(MeshFrame& frame, const uint8_t key[32]) {
-    if (key == nullptr || frame.payload_len <= 28 || frame.payload_len > SMSH_MAX_PAYLOAD) {
+    if (key == nullptr || frame.payload_len < SMSH_MIN_SEALED_LEN || frame.payload_len > SMSH_MAX_PAYLOAD) {
         return false;
     }
     uint8_t aad[128];
@@ -123,13 +137,16 @@ bool PacketHandler::openFramePayload(MeshFrame& frame, const uint8_t key[32]) {
         );
     }
     mbedtls_gcm_free(&gcm);
+    secureZeroMemory(aad, sizeof(aad));
     if (rc != 0) {
+        secureZeroMemory(plaintext, sizeof(plaintext));
         return false;
     }
 
     memset(frame.payload, 0, sizeof(frame.payload));
     memcpy(frame.payload, plaintext, cipher_len);
     frame.payload_len = cipher_len;
+    secureZeroMemory(plaintext, sizeof(plaintext));
     return true;
 }
 
@@ -156,7 +173,9 @@ bool PacketHandler::encodeFrame(
     size_t src_len = strnlen(frame.source, SMSH_MAX_ID_LEN + 1);
     size_t dst_len = strnlen(frame.destination, SMSH_MAX_ID_LEN + 1);
 
-    if (!isValidSafeId(frame.packet_id, SMSH_MAX_ID_LEN) ||
+    if (frame.version != SMSH_VERSION ||
+        frame.hop_limit == 0 || frame.hop_limit > SMSH_MAX_HOPS ||
+        !isValidSafeId(frame.packet_id, SMSH_MAX_ID_LEN) ||
         !isValidSafeId(frame.message_id, SMSH_MAX_ID_LEN) ||
         !isValidSafeId(frame.source, SMSH_MAX_ID_LEN) ||
         !isValidSafeId(frame.destination, SMSH_MAX_ID_LEN) ||
@@ -239,13 +258,16 @@ bool PacketHandler::decodeFrame(
         payload_len > SMSH_MAX_PAYLOAD) {
         return false;
     }
-    if (12 + pkt_len + msg_len + src_len + dst_len + payload_len != body_len) {
+    if ((size_t)12U + pkt_len + msg_len + src_len + dst_len + payload_len != body_len) {
         return false;
     }
 
     memset(&out_frame, 0, sizeof(MeshFrame));
     out_frame.version = raw[4];
     out_frame.hop_limit = raw[5];
+    if (out_frame.version != SMSH_VERSION || out_frame.hop_limit == 0 || out_frame.hop_limit > SMSH_MAX_HOPS) {
+        return false;
+    }
 
     size_t offset = 12;
     memcpy(out_frame.packet_id, raw + offset, pkt_len);
@@ -264,9 +286,86 @@ bool PacketHandler::decodeFrame(
         !isValidSafeId(out_frame.message_id, SMSH_MAX_ID_LEN) ||
         !isValidSafeId(out_frame.source, SMSH_MAX_ID_LEN) ||
         !isValidSafeId(out_frame.destination, SMSH_MAX_ID_LEN)) {
-        memset(&out_frame, 0, sizeof(MeshFrame));
+        secureZeroMemory(&out_frame, sizeof(MeshFrame));
         return false;
     }
+    return true;
+}
+
+static uint32_t nextWhitenWord(uint32_t& state) {
+    state += 0x9E3779B9UL;
+    uint32_t z = state;
+    z = (z ^ (z >> 16)) * 0x85EBCA6BUL;
+    z = (z ^ (z >> 13)) * 0xC2B2AE35UL;
+    return z ^ (z >> 16);
+}
+
+bool PacketHandler::whitenWireFrame(
+    const uint8_t* plain_wire,
+    size_t plain_len,
+    uint32_t fhss_token,
+    uint16_t wire_nonce,
+    uint8_t* out_air,
+    size_t max_air_len,
+    size_t& out_air_len
+) {
+    if (plain_wire == nullptr || out_air == nullptr || plain_len < 16) {
+        return false;
+    }
+    if (fhss_token == 0) {
+        if (plain_len > max_air_len) return false;
+        memcpy(out_air, plain_wire, plain_len);
+        out_air_len = plain_len;
+        return true;
+    }
+    if (plain_len + 2U > max_air_len) {
+        return false;
+    }
+    out_air[0] = (uint8_t)((wire_nonce >> 8) & 0xFFU);
+    out_air[1] = (uint8_t)(wire_nonce & 0xFFU);
+    uint32_t st = fhss_token ^ ((uint32_t)wire_nonce * 0x9E3779B9UL) ^ ((uint32_t)plain_len * 0x85EBCA6BUL);
+    uint32_t ks = 0;
+    for (size_t i = 0; i < plain_len; ++i) {
+        if ((i & 3U) == 0) {
+            ks = nextWhitenWord(st);
+        }
+        out_air[2U + i] = (uint8_t)(plain_wire[i] ^ (uint8_t)((ks >> ((i & 3U) * 8U)) & 0xFFU));
+    }
+    out_air_len = plain_len + 2U;
+    return true;
+}
+
+bool PacketHandler::dewhitenWireFrame(
+    const uint8_t* raw_air,
+    size_t raw_air_len,
+    uint32_t fhss_token,
+    uint8_t* out_plain,
+    size_t max_plain_len,
+    size_t& out_plain_len
+) {
+    if (raw_air == nullptr || out_plain == nullptr) {
+        return false;
+    }
+    if (fhss_token == 0) {
+        if (raw_air_len < 16U || raw_air_len > max_plain_len) return false;
+        memcpy(out_plain, raw_air, raw_air_len);
+        out_plain_len = raw_air_len;
+        return true;
+    }
+    if (raw_air_len < 18U || (raw_air_len - 2U) > max_plain_len) {
+        return false;
+    }
+    uint16_t wire_nonce = ((uint16_t)raw_air[0] << 8) | (uint16_t)raw_air[1];
+    size_t plain_len = raw_air_len - 2U;
+    uint32_t st = fhss_token ^ ((uint32_t)wire_nonce * 0x9E3779B9UL) ^ ((uint32_t)plain_len * 0x85EBCA6BUL);
+    uint32_t ks = 0;
+    for (size_t i = 0; i < plain_len; ++i) {
+        if ((i & 3U) == 0) {
+            ks = nextWhitenWord(st);
+        }
+        out_plain[i] = (uint8_t)(raw_air[2U + i] ^ (uint8_t)((ks >> ((i & 3U) * 8U)) & 0xFFU));
+    }
+    out_plain_len = plain_len;
     return true;
 }
 
@@ -283,4 +382,9 @@ bool PacketHandler::isDuplicateAndRemember(const char* message_id) {
     seen_ids_[next_slot_][SMSH_MAX_ID_LEN] = '\0';
     next_slot_ = (next_slot_ + 1) % DEDUP_CAPACITY;
     return false;
+}
+
+void PacketHandler::clearDeduplicationCache() {
+    secureZeroMemory(seen_ids_, sizeof(seen_ids_));
+    next_slot_ = 0;
 }

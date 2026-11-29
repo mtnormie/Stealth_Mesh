@@ -5,10 +5,13 @@ from __future__ import annotations
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
 import hmac
 import json
+import re
 import threading
 import time
+from urllib.parse import unquote
 from uuid import uuid4
 
 from security.authentication import MessageAuthenticator, SignedEnvelope
@@ -34,6 +37,7 @@ class Group:
     member_tokens: OrderedDict[str, None] = field(default_factory=OrderedDict)
     messages: list[dict[str, object]] = field(default_factory=list)
     quarantined_members: dict[str, dict[str, str]] = field(default_factory=dict)
+    members: dict[str, dict[str, object]] = field(default_factory=dict)
 
 
 class GroupService:
@@ -113,6 +117,114 @@ class GroupService:
             self._dead_mans_switch.arm(group_id)
             return {"group_id": group_id, "name": name[:80], "member_token": member_token}
 
+    def join_or_create_by_code(
+        self,
+        code: str,
+        name: str | None = None,
+        *,
+        member_callsign: str | None = None,
+    ) -> dict[str, str]:
+        """Deterministically create or join a mesh group from a shared offline code (>= 8 chars).
+
+        Both offline Android nodes and localhost instances normalize the code identically
+        (case-insensitive, Cyrillic lookalike safe, QR payload aware) and derive the exact
+        same 16-char ``group_id`` without needing a central server.
+        """
+        if not isinstance(code, str):
+            raise TypeError("code must be a string")
+        parsed = parse_group_invite(code)
+        clean_code = parsed["code"]
+        if len(clean_code) < 8 or len(clean_code) > 128:
+            raise ValueError("group code must contain 8 to 128 characters")
+        gid = derive_mesh_group_id(clean_code)
+        raw_name = (name or parsed.get("name") or "").strip()
+        display_name = raw_name[:80] if raw_name else f"Група {clean_code[:8].upper()}"
+        inviter = parsed.get("inviter", "").strip()
+        with self._lock:
+            existing = self._groups.get(gid)
+            if existing is not None:
+                if raw_name and existing.name.startswith(("Група ", "Радіогрупа ")):
+                    existing.name = display_name
+                member_token = generate_invitation_token()
+                existing.member_tokens[member_token] = None
+                while len(existing.member_tokens) > MAX_MEMBER_TOKENS_PER_GROUP:
+                    existing.member_tokens.popitem(last=False)
+                if inviter:
+                    self._record_member_locked(existing, inviter, role="qr_inviter")
+                if member_callsign and member_callsign.strip():
+                    self._record_member_locked(existing, member_callsign.strip(), role="member")
+                return {
+                    "group_id": existing.group_id,
+                    "name": existing.name,
+                    "code": clean_code,
+                    "member_token": member_token,
+                }
+            if len(self._groups) >= self._max_groups:
+                raise ValueError("maximum number of groups reached")
+            derived_key = hashlib.pbkdf2_hmac(
+                "sha256",
+                clean_code.encode("utf-8"),
+                b"StealthMesh-v2-PBKDF2-868MHz",
+                10000,
+                dklen=32,
+            )
+            versioned = self._key_manager.register_group(gid, initial_key=derived_key)
+            member_token = generate_invitation_token()
+            tokens: OrderedDict[str, None] = OrderedDict()
+            tokens[member_token] = None
+            grp = Group(
+                group_id=gid,
+                name=display_name,
+                key=versioned.key,
+                key_version=versioned.version,
+                member_tokens=tokens,
+            )
+            if inviter:
+                self._record_member_locked(grp, inviter, role="qr_inviter")
+            if member_callsign and member_callsign.strip():
+                self._record_member_locked(grp, member_callsign.strip(), role="member")
+            self._groups[gid] = grp
+            self._dead_mans_switch.arm(gid)
+            return {"group_id": gid, "name": display_name, "code": clean_code, "member_token": member_token}
+
+    def _record_member_locked(
+        self,
+        group: Group,
+        callsign: str,
+        *,
+        source_node: str | None = None,
+        rssi: int | None = None,
+        hops: int | None = None,
+        role: str = "active",
+    ) -> None:
+        clean = (callsign or "").strip()[:48]
+        if not clean:
+            return
+        prev = group.members.get(clean, {})
+        entry: dict[str, object] = {
+            "callsign": clean,
+            "source_node": source_node or prev.get("source_node") or "",
+            "rssi": int(rssi) if rssi is not None else prev.get("rssi"),
+            "hops": int(hops) if hops is not None else prev.get("hops"),
+            "role": role if role != "member" or not prev.get("role") else prev.get("role"),
+            "last_seen": datetime.now(timezone.utc).isoformat(),
+        }
+        group.members[clean] = entry
+
+    def list_members(self, group_id: str) -> list[dict[str, object]]:
+        """Return known fighter callsigns belonging to ``group_id``."""
+        if not isinstance(group_id, str):
+            raise TypeError("group_id must be a string")
+        with self._lock:
+            group = self._groups.get(group_id)
+            if group is None:
+                raise KeyError("group not found")
+            return sorted(
+                (dict(item) for item in group.members.values()),
+                key=lambda x: str(x.get("last_seen", "")),
+                reverse=True,
+            )
+
     def ingest_remote_message(
         self,
         group_id: str,
@@ -139,8 +251,29 @@ class GroupService:
                 while len(self._seen_external_ids) > 512:
                     self._seen_external_ids.popitem(last=False)
             self.ensure_group(gid, "Тактичний ефір Mesh (868 МГц)" if gid == "mesh-default" else f"Радіогрупа {gid}")
-            res = self.send_message(gid, snd, txt)
             group = self._groups[gid]
+            # Intercept encrypted group roster presence frames without polluting chat bubbles
+            if txt.startswith("__SM_PRES__/"):
+                parts = txt.split("/")
+                peer_cs = (parts[2] if len(parts) >= 3 and parts[2].strip() else snd).strip()
+                self._record_member_locked(
+                    group,
+                    peer_cs,
+                    source_node=source_node,
+                    rssi=rssi,
+                    hops=max(1, int(hops)),
+                    role="radio_online",
+                )
+                return {"presence": True, "group_id": gid, "callsign": peer_cs}
+            res = self.send_message(gid, snd, txt)
+            self._record_member_locked(
+                group,
+                snd,
+                source_node=source_node,
+                rssi=rssi,
+                hops=max(1, int(hops)),
+                role="radio_online",
+            )
             if group.messages:
                 last = group.messages[-1]
                 if source_node:
@@ -391,6 +524,19 @@ class GroupService:
                 group.key = b"\x00" * 32
                 group.messages.clear()
                 raise PermissionError("session keys wiped by Dead Man's Switch; SOS-only mode active")
+            self._dead_mans_switch.heartbeat(group_id)
+            if body.startswith("__SM_PRES__/"):
+                parts = body.split("/", 2)
+                callsign = (parts[2].strip() if len(parts) >= 3 else "") or sender
+                self._record_member_locked(group, callsign, role="member")
+                return {
+                    "id": str(uuid4()),
+                    "group_id": group_id,
+                    "sender": callsign,
+                    "body": "",
+                    "presence": parts[1] if len(parts) >= 2 else "PING",
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
             message_id = str(uuid4())
             created_at = datetime.now(timezone.utc).isoformat()
             metadata = {
@@ -420,6 +566,7 @@ class GroupService:
                 "signed_envelope": wire_envelope.to_dict(),
             }
             group.messages.append(record)
+            self._record_member_locked(group, sender, role="member")
             if len(group.messages) > self._max_messages_per_group:
                 del group.messages[0]
             return self._present(group_id, record)
@@ -452,9 +599,17 @@ class GroupService:
                 return []
             return [self._present(group_id, record) for record in group.messages]
 
-    def list_groups(self) -> list[dict[str, str]]:
+    def list_groups(self) -> list[dict[str, object]]:
         with self._lock:
-            return [{"group_id": item.group_id, "name": item.name} for item in self._groups.values()]
+            return [
+                {
+                    "group_id": item.group_id,
+                    "name": item.name,
+                    "member_count": len(item.members),
+                    "members": sorted(item.members.keys()),
+                }
+                for item in self._groups.values()
+            ]
 
     def _present(self, group_id: str, record: dict[str, object]) -> dict[str, str]:
         metadata = {name: str(record[name]) for name in ("id", "group_id", "sender", "created_at")}
@@ -476,6 +631,64 @@ class GroupService:
             if extra_key in record:
                 out[extra_key] = record[extra_key]
         return out  # type: ignore[return-value]
+
+
+_CYR_HOMOGLYPHS = str.maketrans(
+    {
+        "А": "A", "а": "A",
+        "В": "B", "в": "B",
+        "С": "C", "с": "C",
+        "Е": "E", "е": "E",
+        "Н": "H", "н": "H",
+        "І": "I", "і": "I",
+        "К": "K", "к": "K",
+        "М": "M", "м": "M",
+        "О": "O", "о": "O",
+        "Р": "P", "р": "P",
+        "Т": "T", "т": "T",
+        "Х": "X", "х": "X",
+    }
+)
+
+
+def parse_group_invite(raw: str) -> dict[str, str]:
+    """Parse a plain group code, '#code=...' URL, or 'SMG1|CODE|NAME|INVITER' QR invite."""
+    text = (raw or "").strip()
+    name = ""
+    inviter = ""
+    code_part = text
+    if text.startswith("SMG1|"):
+        parts = text.split("|")
+        code_part = parts[1] if len(parts) > 1 else ""
+        name = parts[2].strip()[:60] if len(parts) > 2 else ""
+        inviter = parts[3].strip()[:40] if len(parts) > 3 else ""
+    elif "#code=" in text:
+        code_part = unquote(text.split("#code=", 1)[1].split("&", 1)[0])
+    return {
+        "code": normalize_group_code(code_part),
+        "name": name,
+        "inviter": inviter,
+    }
+
+
+def normalize_group_code(raw: str) -> str:
+    """Canonicalize a shared group code (uppercase, homoglyph-safe, unified hyphens)."""
+    cleaned = (raw or "").strip().translate(_CYR_HOMOGLYPHS).upper()
+    cleaned = re.sub(r"[\u200b-\u200f\ufeff]", "", cleaned)
+    cleaned = re.sub(r"[\s_–—−]+", "-", cleaned)
+    cleaned = re.sub(r"-{2,}", "-", cleaned).strip("-")
+    return cleaned
+
+
+def derive_mesh_group_id(code: str) -> str:
+    """Compute a deterministic 16-char mesh group ID matching the offline mobile JS client."""
+    data = normalize_group_code(code).encode("utf-8")
+    h1 = 0x811C9DC5
+    h2 = 0x811C9DC5 ^ 0x9E3779B9
+    for b in data:
+        h1 = ((h1 ^ b) * 0x01000193) & 0xFFFFFFFF
+        h2 = ((h2 ^ ((b + 0x3D) & 0xFF)) * 0x01000193) & 0xFFFFFFFF
+    return f"grp-{h1:08x}{h2 & 0xFFFF:04x}"
 
 
 def _associated_data(metadata: dict[str, str]) -> bytes:
